@@ -677,7 +677,7 @@ fn configured_vm(
 fn vm_home_error(error: novagpt_vm::VmError) -> String {
     match error {
         novagpt_vm::VmError::NotOwned => "VM store is not owned by the current NovaGPT format. Select an empty directory; legacy stores are not supported.".into(),
-        novagpt_vm::VmError::Busy => "VM store is locked by another NovaGPT owner. Stop that owner before retrying.".into(),
+        novagpt_vm::VmError::HomeLeaseBusy => "VM store is locked by another NovaGPT owner. Stop that owner before retrying.".into(),
         other => format!("Unable to initialize VM: {other}"),
     }
 }

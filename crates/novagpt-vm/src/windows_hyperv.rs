@@ -9,11 +9,15 @@ use std::{
 };
 use tokio::time::Duration;
 
+#[path = "ubuntu_unattend.rs"]
+mod ubuntu_unattend;
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum HostGuestOs {
     Windows,
     Linux,
+    Ubuntu,
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +48,8 @@ struct OwnedInstaller {
     cpus: u8,
     memory_mb: u32,
     disk_gib: u32,
+    #[serde(default)]
+    installer_iso: Option<PathBuf>,
 }
 
 pub(crate) fn hyperv_path(path: &Path) -> VmResult<String> {
@@ -104,7 +110,12 @@ impl VmManager {
         {
             return Err(VmError::InvalidData);
         }
+        let _admin = self.local_installer_guard()?;
         let _serial = self.inner.commands.lock().await;
+        let ubuntu_user = req.username.as_deref().unwrap_or("nova");
+        if req.os == HostGuestOs::Ubuntu {
+            ubuntu_unattend::preflight(ubuntu_user).await?;
+        }
         let parent = self.root().join("installers");
         if parent.exists() && fs::canonicalize(&parent)? != parent {
             return Err(VmError::NotOwned);
@@ -112,6 +123,23 @@ impl VmManager {
         fs::create_dir_all(&parent)?;
         let home = parent.join(&req.name);
         fs::create_dir(&home)?; // Do not reuse an existing installer or another VM.
+        // Prepare and verify unattended media before any Hyper-V resources exist.
+        // On failure preserve this exclusive directory for inspection; never
+        // remove an unrelated VM or overwrite the user's selected ISO.
+        let install_media = if req.os == HostGuestOs::Ubuntu {
+            match ubuntu_unattend::prepare(&iso, &home, ubuntu_user).await {
+                Ok(media) => media,
+                Err(error) => {
+                    // No Hyper-V resource exists yet. Remove only files created by preparation.
+                    let _ = fs::remove_file(home.join("ubuntu-autoinstall.iso"));
+                    let _ = fs::remove_file(home.join("ubuntu-console.dpapi"));
+                    let _ = fs::remove_dir(&home);
+                    return Err(error);
+                }
+            }
+        } else {
+            iso.clone()
+        };
         let owned = OwnedInstaller {
             name: req.name.clone(),
             domain: vm_name(&req.name),
@@ -119,6 +147,7 @@ impl VmManager {
             cpus: req.cpus,
             memory_mb: req.memory_mb,
             disk_gib: req.disk_gib,
+            installer_iso: Some(install_media.clone()),
         };
         let mut manifest = fs::OpenOptions::new()
             .create_new(true)
@@ -140,14 +169,15 @@ impl VmManager {
         let name = ps_string(&owned.domain);
         let home_arg = ps_string(&hyperv_path(&home)?);
         let disk = ps_string(&hyperv_path(&home.join("installed.vhdx"))?);
-        let install_iso = ps_string(&hyperv_path(&iso)?);
-        // No external virtual switch: guests have no network connectivity by default.
-        // The selected ISO is read-only and is never rewritten or copied.
+        let install_iso = ps_string(&hyperv_path(&install_media)?);
+        // No network adapter or external switch. Ubuntu uses a separately
+        // remastered ISO; the caller's original is always read-only.
         let mut script = format!(
             "$ErrorActionPreference = 'Stop'; \
              if (Get-VM -Name {name} -ErrorAction SilentlyContinue) {{ throw 'VM already exists' }}; \
              New-VHD -Path {disk} -Dynamic -SizeBytes {}GB -ErrorAction Stop | Out-Null; \
              New-VM -Name {name} -Path {home_arg} -Generation 2 -NoVHD -MemoryStartupBytes {}MB -ErrorAction Stop | Out-Null; \
+             Get-VMNetworkAdapter -VMName {name} -ErrorAction Stop | Remove-VMNetworkAdapter -ErrorAction Stop; \
              Add-VMHardDiskDrive -VMName {name} -Path {disk} -ErrorAction Stop; \
              Set-VMProcessor -VMName {name} -Count {} -ErrorAction Stop; \
              Set-VMMemory -VMName {name} -DynamicMemoryEnabled $false -StartupBytes {}MB -ErrorAction Stop; \
@@ -201,24 +231,103 @@ impl VmManager {
             cpus: owned.cpus,
             memory_mb: owned.memory_mb,
             disk_gib: owned.disk_gib,
-            unattended: owned.os == HostGuestOs::Windows,
+            unattended: owned.os != HostGuestOs::Linux,
         })
     }
 
     /// Inspect a specifically owned ISO guest without assuming that a name is sufficient ownership.
     pub async fn host_iso_status(&self, name: &str) -> VmResult<String> {
         let (owned, home) = self.load_host_iso(name)?;
-        let script = checked_vm_script(&owned.domain, &home, "Write-Output $vm.State")?;
-        Ok(powershell(&script, Duration::from_secs(20))
-            .await?
-            .trim()
-            .to_owned())
+        let domain = ps_string(&owned.domain);
+        let body = "$firmware = Get-VMFirmware -VM $vm -ErrorAction Stop; \
+                    Write-Output ('state=' + $vm.State); \
+                    Write-Output ('uptime=' + $vm.Uptime); \
+                    Write-Output ('operational=' + ($vm.OperationalStatus -join ',')); \
+                    Write-Output ('disk_bytes=' + (Get-VHD -Path $activeDisk -ErrorAction Stop).FileSize); \
+                    Get-VMDvdDrive -VM $vm -ErrorAction Stop | ForEach-Object { Write-Output ('dvd=' + $_.Path) }; \
+                    $firmware.BootOrder | ForEach-Object { Write-Output ('boot=' + $_.BootType + ' ' + $_.Description) }";
+        let checked = checked_vm_script(&owned.domain, &home, body)?;
+        let script = format!(
+            "if (-not (Get-VM -Name {domain} -ErrorAction SilentlyContinue)) {{ Write-Output 'state=MissingOrUnavailable'; return }}; {checked}"
+        );
+        let status = powershell(&script, Duration::from_secs(20)).await?;
+        Ok(format!(
+            "os={:?}\ninstallation_completion=unverified\n{}",
+            owned.os,
+            status.trim()
+        ))
+    }
+
+    /// Explicit recovery: boot an owned, powered-off installer from its original
+    /// configured DVD or from disk only. DVD boot can reinstall and erase the
+    /// installer disk. Never stop or restart an active installation.
+    pub async fn boot_host_iso(
+        &self,
+        name: &str,
+        from_dvd: bool,
+        override_iso: Option<&Path>,
+    ) -> VmResult<()> {
+        let _admin = self.local_installer_guard()?;
+        let _serial = self.inner.commands.lock().await;
+        let (owned, home) = self.load_host_iso(name)?;
+        if override_iso.is_some() && !from_dvd {
+            return Err(VmError::InvalidData);
+        }
+        let device = if from_dvd {
+            let source = override_iso.or(owned.installer_iso.as_deref()).ok_or(VmError::Unsupported(
+                "Legacy installer does not record its DVD; use --retry-install --iso with a trusted ISO",
+            ))?;
+            let media = fs::canonicalize(source)?;
+            if !media.is_file()
+                || !media
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("iso"))
+            {
+                return Err(VmError::InvalidData);
+            }
+            let media = ps_string(&hyperv_path(&media)?);
+            format!(
+                "$drives = @(Get-VMDvdDrive -VM $vm -ErrorAction Stop); \
+                 $device = @($drives | Where-Object {{ $_.Path -and [IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath({media}) }}); \
+                 if ($device.Count -eq 0) {{ \
+                   $empty = @($drives | Where-Object {{ -not $_.Path }}); \
+                   if ($empty.Count -eq 1) {{ Set-VMDvdDrive -VMDvdDrive $empty[0] -Path {media} -ErrorAction Stop }} \
+                   elseif ($drives.Count -eq 0) {{ Add-VMDvdDrive -VM $vm -Path {media} -ErrorAction Stop }} \
+                   else {{ throw 'No unambiguous empty installer DVD drive; preserve other mounted media' }}; \
+                   $device = @(Get-VMDvdDrive -VM $vm -ErrorAction Stop | Where-Object {{ $_.Path -and [IO.Path]::GetFullPath($_.Path) -ieq [IO.Path]::GetFullPath({media}) }}) \
+                 }}; \
+                 if ($device.Count -ne 1) {{ throw 'Expected owned installer DVD is not attached' }}"
+            )
+        } else {
+            // Use an exclusive disk boot order rather than DVD fallback. This
+            // prevents accidentally reinstalling an unattended guest.
+            "$device = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop)".to_owned()
+        };
+        let body = format!(
+            "if ($vm.State -ne 'Off' -or $vm.OperationalStatus -contains 'InService') {{ Write-Output 'busy'; return }}; \
+             {device}; \
+             Set-VMFirmware -VM $vm -BootOrder $device -ErrorAction Stop; \
+             Start-VM -VM $vm -ErrorAction Stop | Out-Null; \
+             Write-Output 'started'"
+        );
+        let result = powershell(
+            &checked_vm_script(&owned.domain, &home, &body)?,
+            Duration::from_secs(60),
+        )
+        .await?;
+        match result.trim() {
+            "busy" => Err(VmError::Busy),
+            "started" => Ok(()),
+            _ => Err(VmError::CommandFailed),
+        }
     }
 
     pub async fn snapshot_host_iso(&self, name: &str, snapshot: &str) -> VmResult<()> {
         if !valid_name(snapshot, 48) {
             return Err(VmError::InvalidName);
         }
+        let _admin = self.local_installer_guard()?;
         let _serial = self.inner.commands.lock().await;
         let (owned, home) = self.load_host_iso(name)?;
         let body = format!(
@@ -267,19 +376,35 @@ impl VmManager {
         let (owned, home) = self.load_host_iso(installer)?;
         let dest = ps_string(&hyperv_path(destination)?);
         let action = format!(
-            "if ($vm.State -ne 'Off') {{ throw 'Installer VM must be powered off' }}; \
+            "if ($vm.State -ne 'Off' -or $vm.OperationalStatus -contains 'InService') {{ Write-Output 'installer-not-off'; return }}; \
              Convert-VHD -Path $activeDisk -DestinationPath {dest} -VHDType Dynamic -ErrorAction Stop | Out-Null; \
              $converted = Get-VHD -Path {dest} -ErrorAction Stop; \
-             if ($converted.VhdType -ne 'Dynamic') {{ throw 'Converted base must be standalone' }}"
+             if ($converted.VhdType -ne 'Dynamic') {{ throw 'Converted base must be standalone' }}; \
+             if ($converted.FileSize -le 4MB) {{ Write-Output 'installer-empty'; return }}; \
+             Write-Output 'converted'"
         );
-        powershell(
+        let result = powershell(
             &checked_vm_script(&owned.domain, &home, &action)?,
             Duration::from_secs(600),
         )
         .await?;
+        match result.trim() {
+            "installer-not-off" => {
+                return Err(VmError::Unsupported(
+                    "Installer VM must be fully powered off; inspect vm-iso-status and retry",
+                ));
+            }
+            "installer-empty" => {
+                return Err(VmError::Unsupported(
+                    "Installer disk is empty; complete installation before promotion",
+                ));
+            }
+            "converted" => {}
+            _ => return Err(VmError::CommandFailed),
+        }
         let profile = match owned.os {
             HostGuestOs::Windows => crate::VmBootProfile::WindowsUefi,
-            HostGuestOs::Linux => crate::VmBootProfile::LinuxUefi,
+            HostGuestOs::Linux | HostGuestOs::Ubuntu => crate::VmBootProfile::LinuxUefi,
         };
         Ok((profile, owned.cpus, owned.memory_mb))
     }
@@ -296,7 +421,7 @@ fn checked_vm_script(domain: &str, home: &Path, action: &str) -> VmResult<String
         "$ErrorActionPreference = 'Stop'; \
          $vm = Get-VM -Name {name} -ErrorAction Stop; \
          $vmHome = [IO.Path]::GetFullPath({path}).TrimEnd('\'); \
-         if ([IO.Path]::GetFullPath($vm.Path).TrimEnd('\') -ine [IO.Path]::GetFullPath((Join-Path $vmHome {name})).TrimEnd('\')) {{ \
+         if ([IO.Path]::GetFullPath($vm.Path).TrimEnd('\') -ine $vmHome -and [IO.Path]::GetFullPath($vm.Path).TrimEnd('\') -ine [IO.Path]::GetFullPath((Join-Path $vmHome {name})).TrimEnd('\')) {{ \
            throw 'VM configuration is outside the NovaGPT installer home' \
          }}; \
          $disks = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop); \

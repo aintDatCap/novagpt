@@ -205,6 +205,10 @@ enum Command {
         installer: String,
         #[arg(long)]
         image: String,
+        /// On Hyper-V, wait up to this many seconds for a graceful guest shutdown.
+        #[cfg(windows)]
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=7200))]
+        wait_secs: u64,
     },
     /// Start a disposable copy-on-write fork from an approved base image.
     VmFork {
@@ -309,7 +313,7 @@ enum Command {
         #[arg(long, default_value = "baseline")]
         snapshot: String,
     },
-    /// Provision an isolated ISO installer guest with Hyper-V (Windows host only).
+    /// Provision an isolated Hyper-V guest (Windows/Ubuntu unattended, Linux manual).
     #[cfg(windows)]
     VmInstallIso {
         #[arg(long)]
@@ -318,6 +322,9 @@ enum Command {
         iso: PathBuf,
         #[arg(long, value_enum)]
         os: VmIsoOs,
+        /// Local console username; Ubuntu defaults to nova.
+        #[arg(long)]
+        username: Option<String>,
         #[arg(long, default_value_t = 4)]
         cpus: u8,
         #[arg(long, default_value_t = 8192)]
@@ -330,6 +337,18 @@ enum Command {
     VmIsoStatus {
         #[arg(long)]
         name: String,
+    },
+    /// Boot an owned powered-off installer; DVD boot may erase the guest disk.
+    #[cfg(windows)]
+    VmIsoBoot {
+        #[arg(long)]
+        name: String,
+        /// Explicitly reinstall from the recorded DVD; otherwise boot disk only.
+        #[arg(long)]
+        retry_install: bool,
+        /// Explicit trusted replacement ISO for legacy or ejected installation media.
+        #[arg(long, requires = "retry_install")]
+        iso: Option<PathBuf>,
     },
     /// Checkpoint an owned, powered-off Hyper-V ISO guest.
     #[cfg(windows)]
@@ -359,6 +378,7 @@ enum Command {
 enum VmIsoOs {
     Windows,
     Linux,
+    Ubuntu,
 }
 
 #[derive(Subcommand)]
@@ -775,6 +795,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None if local.vm_enabled => Some(local.vm_directory()?),
         None => None,
     };
+    #[cfg(windows)]
+    let installer_admin = if matches!(
+        &cli.command,
+        Some(
+            Command::VmInstallIso { .. }
+                | Command::VmIsoStatus { .. }
+                | Command::VmIsoBoot { .. }
+                | Command::VmIsoSnapshot { .. }
+                | Command::VmPromoteIso { .. }
+                | Command::VmInstallWindows { .. }
+                | Command::VmSnapshotWindows { .. }
+        )
+    ) {
+        Some(novagpt_vm::LocalInstallerAdmin::new(
+            vm_home
+                .as_ref()
+                .ok_or("--vm-home or local VM configuration required")?,
+        )?)
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    let vm = if installer_admin.is_some() {
+        None
+    } else {
+        vm_home.map(VmManager::new).transpose()?
+    };
+    #[cfg(not(windows))]
     let vm = vm_home.map(VmManager::new).transpose()?;
     // Local VM commands must not acquire browser, agent-history or audit ownership.
     let serving = matches!(&cli.command, Some(Command::Stdio | Command::Http { .. }));
@@ -1022,11 +1070,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             println!("{}", serde_json::to_string_pretty(&approved)?);
         }
-        Some(Command::VmPromoteIso { installer, image }) => {
-            let vm = extras
+        Some(Command::VmPromoteIso {
+            installer,
+            image,
+            #[cfg(windows)]
+            wait_secs,
+        }) => {
+            #[cfg(windows)]
+            if wait_secs > 0 {
+                println!(
+                    "Waiting for owned installer {installer} to power off (up to {wait_secs} seconds)..."
+                );
+                installer_admin
+                    .as_ref()
+                    .ok_or("installer admin unavailable")?
+                    .wait_until_off(&installer, wait_secs)
+                    .await?;
+            }
+            #[cfg(windows)]
+            let registered = installer_admin
+                .as_ref()
+                .ok_or("installer admin unavailable")?
+                .promote(VmPromoteRequest { installer, image })
+                .await?;
+            #[cfg(not(windows))]
+            let registered = extras
                 .vm
-                .ok_or("--vm-home or local VM configuration required")?;
-            let registered = vm
+                .ok_or("--vm-home or local VM configuration required")?
                 .promote_iso(VmPromoteRequest { installer, image })
                 .await?;
             println!(
@@ -1201,22 +1271,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             name,
             iso,
             os,
+            username,
             cpus,
             memory_mb,
             disk_gib,
         }) => {
-            let vm = extras
-                .vm
-                .ok_or("--vm-home or local VM configuration required")?;
+            let vm = installer_admin
+                .as_ref()
+                .ok_or("installer admin unavailable")?;
             let result = vm
-                .install_host_iso(HostIsoRequest {
-                    name,
+                .install(HostIsoRequest {
+                    name: name.clone(),
                     iso,
                     os: match os {
                         VmIsoOs::Windows => HostGuestOs::Windows,
                         VmIsoOs::Linux => HostGuestOs::Linux,
+                        VmIsoOs::Ubuntu => HostGuestOs::Ubuntu,
                     },
-                    username: None,
+                    username,
                     cpus,
                     memory_mb,
                     disk_gib,
@@ -1226,20 +1298,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "Created Hyper-V ISO guest: {} ({} CPU, {} MiB RAM, {} GiB VHDX, unattended={})",
                 result.domain, result.cpus, result.memory_mb, result.disk_gib, result.unattended
             );
+            if matches!(os, VmIsoOs::Ubuntu) {
+                println!(
+                    "Ubuntu installation started; completion is unverified. It should power off when finished."
+                );
+                println!(
+                    "DPAPI credential file: {}",
+                    vm.root()
+                        .join("installers")
+                        .join(&name)
+                        .join("ubuntu-console.dpapi")
+                        .display()
+                );
+                println!(
+                    "Inspect with vm-iso-status --name {name}; use vm-iso-boot --name {name} to boot disk only."
+                );
+            }
         }
         #[cfg(windows)]
         Some(Command::VmIsoStatus { name }) => {
-            let vm = extras
-                .vm
-                .ok_or("--vm-home or local VM configuration required")?;
-            println!("{}", vm.host_iso_status(&name).await?);
+            let vm = installer_admin
+                .as_ref()
+                .ok_or("installer admin unavailable")?;
+            println!("{}", vm.status(&name).await?);
+        }
+        #[cfg(windows)]
+        Some(Command::VmIsoBoot {
+            name,
+            retry_install,
+            iso,
+        }) => {
+            let vm = installer_admin
+                .as_ref()
+                .ok_or("installer admin unavailable")?;
+            vm.boot(&name, retry_install, iso.as_deref()).await?;
+            println!(
+                "Started owned installer {name} from {}",
+                if retry_install { "DVD" } else { "disk only" }
+            );
         }
         #[cfg(windows)]
         Some(Command::VmIsoSnapshot { name, snapshot }) => {
-            let vm = extras
-                .vm
-                .ok_or("--vm-home or local VM configuration required")?;
-            vm.snapshot_host_iso(&name, &snapshot).await?;
+            let vm = installer_admin
+                .as_ref()
+                .ok_or("installer admin unavailable")?;
+            vm.snapshot(&name, &snapshot).await?;
             println!("Created powered-off checkpoint {snapshot} for NovaGPT-install-{name}");
         }
         Some(Command::VmInstallWindows {
@@ -1250,19 +1353,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             memory_mb,
             disk_gib,
         }) => {
+            #[cfg(windows)]
+            let vm = installer_admin
+                .as_ref()
+                .ok_or("installer admin unavailable")?;
+            #[cfg(not(windows))]
             let vm = extras
                 .vm
                 .ok_or("--vm-home or local VM configuration required")?;
-            let result = vm
-                .install_windows_iso(WindowsInstallRequest {
-                    name,
-                    iso,
-                    username,
-                    cpus,
-                    memory_mb,
-                    disk_gib,
-                })
-                .await?;
+            let request = WindowsInstallRequest {
+                name,
+                iso,
+                username,
+                cpus,
+                memory_mb,
+                disk_gib,
+            };
+            #[cfg(windows)]
+            let result = vm.install_windows(request).await?;
+            #[cfg(not(windows))]
+            let result = vm.install_windows_iso(request).await?;
             println!(
                 "Created Windows installer VM: {} ({} vCPU, {} MiB RAM, {} GiB disk, unattended={})",
                 result.domain, result.cpus, result.memory_mb, result.disk_gib, result.unattended
@@ -1276,10 +1386,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("Enabled NAT networking for novagpt-install-{name}");
         }
         Some(Command::VmSnapshotWindows { name, snapshot }) => {
-            let vm = extras
+            #[cfg(windows)]
+            installer_admin
+                .as_ref()
+                .ok_or("installer admin unavailable")?
+                .snapshot(&name, &snapshot)
+                .await?;
+            #[cfg(not(windows))]
+            extras
                 .vm
-                .ok_or("--vm-home or local VM configuration required")?;
-            vm.snapshot_windows_installer(&name, &snapshot).await?;
+                .ok_or("--vm-home or local VM configuration required")?
+                .snapshot_windows_installer(&name, &snapshot)
+                .await?;
             println!("Created stopped-guest snapshot {snapshot} for novagpt-install-{name}");
         }
         Some(Command::VmExecWindows {

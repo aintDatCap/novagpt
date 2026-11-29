@@ -44,7 +44,7 @@ const MAX_COMMAND_OUTPUT: usize = 48 * 1024;
 const MAX_EXEC_MS: u64 = 300_000;
 const MAX_TRANSFER_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug, Error)]
+#[derive(Error)]
 pub enum VmError {
     #[error("VMs are disabled; start NovaGPT with an explicit VM home")]
     Disabled,
@@ -58,19 +58,48 @@ pub enum VmError {
     Unsupported(&'static str),
     #[error("VM command failed; inspect the host hypervisor and NovaGPT VM home")]
     CommandFailed,
+    #[error(
+        "Could not run Hyper-V PowerShell ({0:?}); check Windows PowerShell availability and permissions"
+    )]
+    PowerShellUnavailable(std::io::ErrorKind),
+    #[error(
+        "Hyper-V PowerShell failed (exit code {exit_code:?}, reported category {category}); check Hyper-V availability, permissions and VM state"
+    )]
+    PowerShellFailed {
+        exit_code: Option<i32>,
+        category: &'static str,
+    },
     #[error("VM operation timed out")]
     Timeout,
     #[error("VM output exceeded its safety bound")]
     OutputLimit,
     #[error("VM state is inconsistent or no longer owned by this process")]
     NotOwned,
-    #[error("VM state is busy")]
+    #[error(
+        "VM home is locked by another NovaGPT owner; stop the owning NovaGPT server or process, retry the CLI command, then restart the owner. Do not delete the lease file"
+    )]
+    HomeLeaseBusy,
+    #[error(
+        "Another local installer or image publication is in progress; wait for it to finish before retrying"
+    )]
+    InstallerLeaseBusy,
+    #[error(
+        "VM operation is busy or exceeds an admission limit; check VM state and resource capacity"
+    )]
     Busy,
     #[error("VM data is invalid")]
     InvalidData,
     #[error("VM filesystem operation failed: {0}")]
     Io(#[from] std::io::Error),
 }
+// Rust's Result-returning CLI entry points may print Debug rather than Display.
+// Keep the actionable, bounded error messages in both representations.
+impl std::fmt::Debug for VmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 pub type VmResult<T> = Result<T, VmError>;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -189,6 +218,8 @@ struct VmInner {
     root: PathBuf,
     // OS-managed exclusive lock: another NovaGPT process cannot mutate this home.
     _home_lease: fs::File,
+    #[cfg(windows)]
+    installer_admin: bool,
     backend: VmBackend,
     commands: Mutex<()>,
     children: Mutex<HashMap<String, Child>>,
@@ -198,9 +229,109 @@ pub struct VmManager {
     inner: Arc<VmInner>,
 }
 
+fn acquire_store_lease(root: &Path, name: &str, busy: VmError) -> VmResult<fs::File> {
+    let path = root.join(name);
+    if path
+        .symlink_metadata()
+        .is_ok_and(|meta| !meta.is_file() || meta.file_type().is_symlink())
+    {
+        return Err(VmError::NotOwned);
+    }
+    let lease = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    lease.try_lock_exclusive().map_err(|error| {
+        if error.kind() == std::io::ErrorKind::WouldBlock
+            || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+            || (cfg!(windows) && error.raw_os_error() == Some(33))
+        {
+            busy
+        } else {
+            VmError::Io(error)
+        }
+    })?;
+    Ok(lease)
+}
+
+// Only the local CLI can construct this restricted administrative handle.
+// It deliberately does not expose the runtime manager or any fork operations.
+#[cfg(windows)]
+pub struct LocalInstallerAdmin(VmManager);
+
+#[cfg(windows)]
+impl LocalInstallerAdmin {
+    pub fn new(root: impl AsRef<Path>) -> VmResult<Self> {
+        Ok(Self(VmManager::new_with_lease(root.as_ref(), true)?))
+    }
+
+    pub fn root(&self) -> &Path {
+        self.0.root()
+    }
+
+    pub async fn install(
+        &self,
+        request: windows_hyperv::HostIsoRequest,
+    ) -> VmResult<windows_hyperv::HostIsoResult> {
+        self.0.install_host_iso(request).await
+    }
+
+    pub async fn status(&self, name: &str) -> VmResult<String> {
+        self.0.host_iso_status(name).await
+    }
+
+    pub async fn boot(
+        &self,
+        name: &str,
+        from_dvd: bool,
+        override_iso: Option<&Path>,
+    ) -> VmResult<()> {
+        self.0.boot_host_iso(name, from_dvd, override_iso).await
+    }
+
+    pub async fn snapshot(&self, name: &str, snapshot: &str) -> VmResult<()> {
+        self.0.snapshot_host_iso(name, snapshot).await
+    }
+
+    pub async fn wait_until_off(&self, name: &str, seconds: u64) -> VmResult<()> {
+        if !(1..=7200).contains(&seconds) {
+            return Err(VmError::InvalidData);
+        }
+        tokio::time::timeout(Duration::from_secs(seconds), async {
+            loop {
+                let status = self.status(name).await?;
+                let state = status.lines().find_map(|line| line.strip_prefix("state="));
+                let busy = status.lines().any(|line| line.strip_prefix("operational=").is_some_and(|v| v.split(',').any(|s| s == "InService")));
+                match state {
+                    Some("Off") if !busy => return Ok(()),
+                    Some("Running" | "Starting" | "Stopping" | "Off") => {},
+                    _ => return Err(VmError::Unsupported("Installer is missing, saved, paused or in an unexpected state; inspect vm-iso-status")),
+                }
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+        }).await.map_err(|_| VmError::Timeout)?
+    }
+
+    pub async fn promote(&self, request: image_promotion::VmPromoteRequest) -> VmResult<VmImage> {
+        self.0.promote_iso(request).await
+    }
+
+    pub async fn install_windows(
+        &self,
+        request: windows_unattend::WindowsInstallRequest,
+    ) -> VmResult<windows_unattend::WindowsInstallResult> {
+        self.0.install_windows_iso(request).await
+    }
+}
+
 impl VmManager {
     pub fn new(root: impl AsRef<Path>) -> VmResult<Self> {
-        let root = root.as_ref();
+        Self::new_with_lease(root.as_ref(), false)
+    }
+
+    fn new_with_lease(root: &Path, installer_admin: bool) -> VmResult<Self> {
         if root.exists() && root.symlink_metadata()?.file_type().is_symlink() {
             return Err(VmError::NotOwned);
         }
@@ -249,39 +380,43 @@ impl VmManager {
                 fs::set_permissions(root.join(subdir), fs::Permissions::from_mode(0o700))?;
             }
         }
-        let lease_path = root.join("novagpt-vm-lease");
-        if lease_path
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_symlink())
-        {
-            return Err(VmError::NotOwned);
-        }
-        let lease = fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lease_path)?;
-        lease.try_lock_exclusive().map_err(|error| {
-            // fs2 reports lock contention with a platform-specific OS error.
-            if error.kind() == std::io::ErrorKind::WouldBlock
-                || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
-                || (cfg!(windows) && error.raw_os_error() == Some(33))
-            {
-                VmError::Busy
-            } else {
-                VmError::Io(error)
-            }
-        })?;
+        let lease = if installer_admin {
+            acquire_store_lease(
+                &root,
+                "novagpt-vm-installer-lease",
+                VmError::InstallerLeaseBusy,
+            )?
+        } else {
+            acquire_store_lease(&root, "novagpt-vm-lease", VmError::HomeLeaseBusy)?
+        };
         Ok(Self {
             inner: Arc::new(VmInner {
                 root,
                 _home_lease: lease,
+                #[cfg(windows)]
+                installer_admin,
                 backend: VmBackend::host(),
                 commands: Mutex::new(()),
                 children: Mutex::new(HashMap::new()),
             }),
         })
+    }
+
+    // Independent installer administration is safe on Windows: MCP only
+    // controls disposable forks and reads immutable, atomically published bases.
+    // Every local writer of an installer or image takes this second lease.
+    #[cfg(windows)]
+    fn local_installer_guard(&self) -> VmResult<Option<fs::File>> {
+        if self.inner.installer_admin {
+            Ok(None)
+        } else {
+            acquire_store_lease(
+                self.root(),
+                "novagpt-vm-installer-lease",
+                VmError::InstallerLeaseBusy,
+            )
+            .map(Some)
+        }
     }
 
     pub fn backend(&self) -> VmBackend {
@@ -347,6 +482,8 @@ impl VmManager {
         memory_mb: u32,
         boot_profile: VmBootProfile,
     ) -> VmResult<VmImage> {
+        #[cfg(windows)]
+        let _publication = self.local_installer_guard()?;
         validate_image_name(name)?;
         if self.backend() == VmBackend::Qemu && boot_profile == VmBootProfile::WindowsUefi {
             return Err(VmError::Unsupported(
@@ -1571,6 +1708,48 @@ async fn start_hyperv(
         .map(|_| ())
 }
 
+// PowerShell error records can contain scripts, credentials and host paths.
+// Never forward raw messages or arbitrary identifiers; emit fixed labels only.
+fn powershell_error_category(stderr: &[u8]) -> &'static str {
+    let bounded = &stderr[..stderr.len().min(MAX_COMMAND_OUTPUT)];
+    let text = String::from_utf8_lossy(bounded);
+    for line in text.lines() {
+        let line = line.trim_start();
+        let Some(record) = line
+            .strip_prefix("+ CategoryInfo")
+            .or_else(|| line.strip_prefix("CategoryInfo"))
+        else {
+            continue;
+        };
+        let Some((_, detail)) = record.split_once(':') else {
+            continue;
+        };
+        let category = detail.split(':').next().unwrap_or_default().trim();
+        match category {
+            "PermissionDenied" => return "PermissionDenied",
+            "SecurityError" => return "SecurityError",
+            "ObjectNotFound" => return "ObjectNotFound",
+            "ResourceUnavailable" => return "ResourceUnavailable",
+            "ResourceBusy" => return "ResourceBusy",
+            "ResourceExists" => return "ResourceExists",
+            "InvalidArgument" => return "InvalidArgument",
+            "InvalidOperation" => return "InvalidOperation",
+            "OperationStopped" => return "OperationStopped",
+            "NotInstalled" => return "NotInstalled",
+            "NotSpecified" => return "NotSpecified",
+            _ => {}
+        }
+    }
+    "Unclassified"
+}
+
+fn powershell_failure(exit_code: Option<i32>, stderr: &[u8]) -> VmError {
+    VmError::PowerShellFailed {
+        exit_code,
+        category: powershell_error_category(stderr),
+    }
+}
+
 async fn powershell(script: &str, timeout_duration: Duration) -> VmResult<String> {
     let output = run_command(
         "powershell.exe",
@@ -1582,9 +1761,13 @@ async fn powershell(script: &str, timeout_duration: Duration) -> VmResult<String
         ],
         timeout_duration,
     )
-    .await?;
+    .await
+    .map_err(|error| match error {
+        VmError::Io(error) => VmError::PowerShellUnavailable(error.kind()),
+        other => other,
+    })?;
     if !output.status.success() {
-        return Err(VmError::CommandFailed);
+        return Err(powershell_failure(output.status.code(), &output.stderr));
     }
     String::from_utf8(output.stdout).map_err(|_| VmError::InvalidData)
 }
@@ -1792,11 +1975,82 @@ mod tests {
     }
 
     #[test]
+    fn powershell_failure_reports_only_fixed_category_and_exit_code() {
+        let stderr = b"secret-script --password SECRET\n\x1b[31mC:\\private\\disk.vhdx\n    + CategoryInfo : PermissionDenied: (SECRET:String) [], Exception\n    + FullyQualifiedErrorId : SECRET";
+        let error = powershell_failure(Some(1), stderr);
+        assert!(matches!(
+            &error,
+            VmError::PowerShellFailed {
+                exit_code: Some(1),
+                category: "PermissionDenied",
+            }
+        ));
+        for message in [error.to_string(), format!("{error:?}")] {
+            assert!(message.contains("PermissionDenied"));
+            assert!(message.contains("Some(1)"));
+            assert!(!message.contains("SECRET"));
+            assert!(!message.contains("secret-script"));
+            assert!(!message.contains("private"));
+            assert!(!message.contains('\x1b'));
+        }
+        let unknown = powershell_failure(None, b"+ CategoryInfo : SECRET: arbitrary\xff");
+        assert!(matches!(
+            unknown,
+            VmError::PowerShellFailed {
+                exit_code: None,
+                category: "Unclassified",
+            }
+        ));
+        let mut oversized = vec![b'x'; MAX_COMMAND_OUTPUT];
+        oversized.extend_from_slice(b"\n+ CategoryInfo : SecurityError: hidden");
+        assert_eq!(powershell_error_category(&oversized), "Unclassified");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_installer_lease_is_independent_but_serializes_local_writers() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = VmManager::new(temp.path()).unwrap();
+        let admin = LocalInstallerAdmin::new(temp.path()).unwrap();
+        assert!(matches!(
+            VmManager::new(temp.path()),
+            Err(VmError::HomeLeaseBusy)
+        ));
+        assert!(matches!(
+            LocalInstallerAdmin::new(temp.path()),
+            Err(VmError::InstallerLeaseBusy)
+        ));
+        assert!(matches!(
+            runtime.local_installer_guard(),
+            Err(VmError::InstallerLeaseBusy)
+        ));
+        drop(admin);
+        assert!(runtime.local_installer_guard().unwrap().is_some());
+        assert!(LocalInstallerAdmin::new(temp.path()).is_ok());
+    }
+
+    #[test]
     fn only_one_vm_manager_can_own_a_home_across_live_handles() {
         let temp = tempfile::tempdir().unwrap();
         let first = VmManager::new(temp.path()).unwrap();
-        assert!(matches!(VmManager::new(temp.path()), Err(VmError::Busy)));
+        let clone = first.clone();
+        let error = match VmManager::new(temp.path()) {
+            Ok(_) => panic!("a second manager must not acquire the lease"),
+            Err(error) => error,
+        };
+        assert!(matches!(&error, VmError::HomeLeaseBusy));
+        for message in [error.to_string(), format!("{error:?}")] {
+            assert!(message.contains("stop the owning NovaGPT"));
+            assert!(message.contains("restart the owner"));
+            assert!(message.contains("Do not delete the lease file"));
+        }
+        assert!(!VmError::Busy.to_string().contains("locked by another"));
         drop(first);
+        assert!(matches!(
+            VmManager::new(temp.path()),
+            Err(VmError::HomeLeaseBusy)
+        ));
+        drop(clone);
         // Concurrent tests may fork a QEMU child while the lease fd is open.
         // A forked child shares the lock until exec closes its inherited fd.
         // Allow that brief transition, but fail if the lease remains held.
@@ -1804,7 +2058,7 @@ mod tests {
         loop {
             match VmManager::new(temp.path()) {
                 Ok(_) => break,
-                Err(VmError::Busy) if std::time::Instant::now() < deadline => {
+                Err(VmError::HomeLeaseBusy) if std::time::Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(error) => {

@@ -112,15 +112,42 @@ cargo run -p novagpt-cli -- --root C:\Projects\novagpt --vm-home E:\NovaGPT-VM-T
 cargo run -p novagpt-cli -- --root C:\Projects\novagpt --vm-home E:\NovaGPT-VM-Tests vm-iso-snapshot --name cachyos-test --snapshot baseline
 ~~~
 
-Each guest receives a dynamic VHDX of the requested *virtual capacity* in a dedicated installer directory on E:. Windows 11 additionally receives a small ISO9660 disc containing Autounattend.xml, virtual TPM, and Windows Secure Boot. NovaGPT sends an initial virtual-keyboard Space key to confirm the EFI DVD boot prompt. Linux ISO guests default to Secure Boot off. No source ISO is modified.
+Each guest receives a dynamic VHDX of the requested *virtual capacity* in a dedicated installer directory on E:. Windows 11 additionally receives a small ISO9660 disc containing Autounattend.xml, virtual TPM, and Windows Secure Boot. NovaGPT sends an initial virtual-keyboard Space key to confirm the EFI DVD boot prompt. Linux ISO guests default to Secure Boot off. No source ISO is modified. Generic `--os linux` remains manual; `--os ubuntu` enables the Ubuntu Server autoinstall path below.
 
 The unattended Windows account currently uses the same **weak disposable-only password** noted in the Linux provisioning section below; never connect it to an untrusted network. ISO VM status/checkpoints validate the registered VM's configuration location. **Not implemented for these ISO guests:** Windows PowerShell Direct guest execution, deletion/rollback of partially created VMs, arbitrary network connections, or exposed MCP installer operations. An active Hyper-V VM does not alone prove that its guest OS installed successfully.
 
 **Live Windows-host evidence (2026-11-14):** CachyOS reached its graphical live desktop under Hyper-V with 4 vCPUs, 8192 MiB and an 80 GiB virtual disk on E:. A powered-on snapshot was denied and a powered-off baseline snapshot succeeded. Windows 11 25H2 completed unattended installation and reached the NovaTester desktop; the Hyper-V Heartbeat reported OK, and an off-guest baseline checkpoint succeeded. A second fresh Windows 11 ISO VM reached setup automatically without manual keyboard input and was then removed.
 
+### Ubuntu Server unattended on Hyper-V (Windows host)
+
+Use a trusted Ubuntu Server 24.04+ amd64 ISO. The default WSL Linux distribution must provide Python 3, xorriso, OpenSSL and wslpath. For Ubuntu WSL, install the prerequisites once:
+
+~~~powershell
+wsl -- sudo apt-get install -y python3 xorriso openssl
+~~~
+
+~~~powershell
+cargo run -p novagpt-cli -- --vm-home E:\novagptvm vm-install-iso --name ubuntu-server-base-install --iso C:\OS\ubuntu-26.04.1-live-server-amd64.iso --os ubuntu --username nova --cpus 4 --memory-mb 4096 --disk-gib 60
+cargo run -p novagpt-cli -- --vm-home E:\novagptvm vm-iso-status --name ubuntu-server-base-install
+cargo run -p novagpt-cli -- --vm-home E:\novagptvm vm-promote-iso --installer ubuntu-server-base-install --image ubuntu-server-26-04 --wait-secs 1800
+~~~
+
+NovaGPT remasters a separate bootable ISO with the Subiquity configuration, updates the media checksums, verifies the UEFI entry and modified files, and never modifies the original ISO. It provisions an isolated Hyper-V guest, disables network access and SSH, configures the whole **new guest disk** for installation, generates a strong random console password and requests poweroff after successful installation. The password is not printed; the DPAPI-protected credential is saved in `installers/<name>/ubuntu-console.dpapi`. To retrieve it locally under the same Windows account (do not paste it into logs or chats):
+
+~~~powershell
+Add-Type -AssemblyName System.Security
+$p = 'E:\novagptvm\installers\ubuntu-server-base-install\ubuntu-console.dpapi'
+$bytes = [Convert]::FromBase64String([IO.File]::ReadAllText($p))
+[Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($bytes,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser))
+~~~
+
+Status includes power state, operational state, active disk size, DVD and boot order. For an owned, fully powered-off installer, `vm-iso-boot --name <name>` boots only the disk; `vm-iso-boot --name <name> --retry-install` explicitly boots the recorded installation DVD and can erase the guest disk. If the DVD is missing, the command can reattach the recorded medium into an unambiguous empty drive. A legacy installer can use `--retry-install --iso <trusted-local-iso>`. Never retry from DVD on a disk containing data that must be preserved. In-progress Hyper-V state transitions are not forcibly interrupted. `vm-promote-iso --wait-secs` waits for shutdown without forcing it; a timeout or nonempty disk does not prove installation succeeded. Boot the installed guest and validate it before relying on the base.
+
+The real Ubuntu 26.04.1 media remaster and WSL GRUB tests passed on Windows; a full Hyper-V unattended installation and boot of the installed OS have not yet been verified.
+
 ### Promote a Windows installer and fork immutable bases (Windows host)
 
-The local CLI can flatten a trusted powered-off installer VM into an approved image. To make this VM store available to the running MCP server and to VM-backed subagents, select it once with `novagpt vm-set-home --path E:\novagptvm` and restart the server. Choose an empty directory or a current NovaGPT-owned store (with its ownership marker). Legacy unmarked stores are rejected; there is no automatic migration or adoption. Enabling VM support requires an explicit storage path: there is no implicit default or legacy path fallback. The Settings page also supports editing the VM storage path. Stop the MCP server before running local VM commands on its store. This changes the per-user VM home setting without copying or moving any images. The explicit `--vm-home` CLI flag still overrides the saved selection for individual commands.
+The local CLI can flatten a trusted powered-off installer VM into an approved image. To make this VM store available to the running MCP server and to VM-backed subagents, select it once with `novagpt vm-set-home --path E:\novagptvm` and restart the server. Choose an empty directory or a current NovaGPT-owned store (with its ownership marker). Legacy unmarked stores are rejected; there is no automatic migration or adoption. Enabling VM support requires an explicit storage path: there is no implicit default or legacy path fallback. The Settings page also supports editing the VM storage path. Windows local installer creation, status, boot, checkpoints and ISO promotion use a separate exclusive installer lease, so they can coexist with the MCP runtime lease. The runtime remains exclusive for disposable fork management. Linux and local commands using the runtime lease still require stopping the other owner. Never delete a lease file to bypass contention. This changes the per-user VM home setting without copying or moving any images. The explicit `--vm-home` CLI flag still overrides the saved selection for individual commands.
 
 The local CLI can then promote and fork an installer:
 
@@ -131,7 +158,7 @@ novagpt --vm-home E:\NovaGPT-VM-Tests vm-fork-status --id vm-0123456789abcdef
 novagpt --vm-home E:\NovaGPT-VM-Tests vm-fork-destroy --id vm-0123456789abcdef
 ~~~
 
-Promotion never overwrites existing images and does not delete the installer VM, snapshots or disk. It checks the owned VM name, configuration location, backing VHDX/AVHDX chain, and powered-off state. It converts the active disk to an independent dynamic VHDX, records its SHA-256 and boot profile, and marks the base read-only. A failed conversion may leave an unregistered image directory for inspection. The original installer remains for recovery and is retired manually only after validation; do not remove a parent disk while snapshots still depend on it.
+Promotion never overwrites existing images and does not delete the installer VM, snapshots or disk. It checks the owned VM name, configuration location, backing VHDX/AVHDX chain, and powered-off state. It converts the active disk to an independent dynamic VHDX, records its SHA-256 and boot profile, and marks the base read-only. Promotion stages the converted disk and manifest outside the image registry and publishes the completed base atomically. Failed conversions do not reserve the image name; old empty image directories can be recovered automatically, while nonempty images are never overwritten. Hyper-V promotion rejects a still-running installer or an obviously empty converted disk. The original installer remains for recovery and is retired manually only after validation; do not remove a parent disk while snapshots still depend on it.
 
 A Windows fork receives a new differencing VHDX pointing at that immutable base, a distinct TPM/key protector, Windows Secure Boot, and the image's CPU/RAM defaults (overridable). Destroy validates the exact owned disk before removing the VM and only its instance files, never the base. Owned Hyper-V forks can be inspected and destroyed across NovaGPT restarts.
 
