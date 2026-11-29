@@ -668,7 +668,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "workspace_id": current.workspace_id,
                     "root": current.root,
                     "allowed_extra_roots": local.allowed_roots.len(),
-                    "vm_configured": local.vm_enabled || cli.vm_home.is_some(),
+                    "vm_configured": (local.vm_enabled && local.vm_home.is_some()) || cli.vm_home.is_some(),
                     "browser_configured": local.browser_enabled ||
                         (cli.chatgpt_chrome.is_some() && cli.chatgpt_profile.is_some()),
                     "http_listen_address": "127.0.0.1",
@@ -724,9 +724,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     if let Some(Command::VmSetHome { path }) = &cli.command {
-        let canonical = std::fs::canonicalize(path)?;
-        // Refuse arbitrary directories and foreign hypervisor storage.
-        VmManager::new(&canonical)?;
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("VM home must be an absolute path without parent traversal".into());
+        }
+        // Initialize only an empty or current owned store, never migrate legacy data.
+        let manager = VmManager::new(path)?;
+        let canonical = manager.root().to_path_buf();
         let mut saved = LocalSettings::load()?;
         saved.vm_home = Some(canonical.clone());
         saved.vm_enabled = true;
@@ -760,23 +767,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         diagnostics.init();
     }
 
-    let mut approved_roots = local.allowed_roots;
+    let mut approved_roots = local.allowed_roots.clone();
     approved_roots.extend(cli.allow_root);
     let workspaces = WorkspaceRegistry::new(&root, &approved_roots)?;
     let vm_home = match cli.vm_home {
         Some(dir) => Some(dir),
-        None if local.vm_enabled => Some(match local.vm_home.as_ref() {
-            Some(path) => path.clone(),
-            None => settings::global_dir()?.join("vms"),
-        }),
+        None if local.vm_enabled => Some(local.vm_directory()?),
         None => None,
     };
     let vm = vm_home.map(VmManager::new).transpose()?;
-    let browser_enabled = local.browser_enabled;
-    let requested_browser = browser_enabled
-        || cli.chatgpt_chrome.is_some()
-        || cli.chatgpt_profile.is_some()
-        || cli.browser_dev_origin.is_some();
+    // Local VM commands must not acquire browser, agent-history or audit ownership.
+    let serving = matches!(&cli.command, Some(Command::Stdio | Command::Http { .. }));
+    let browser_enabled = serving && local.browser_enabled;
+    let requested_browser = serving
+        && (browser_enabled
+            || cli.chatgpt_chrome.is_some()
+            || cli.chatgpt_profile.is_some()
+            || cli.browser_dev_origin.is_some());
     let configured_chrome = cli
         .chatgpt_chrome
         .or_else(|| std::env::var_os("NOVAGPT_CHROME_PATH").map(PathBuf::from))
@@ -786,7 +793,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let profile = match cli.chatgpt_profile {
+    let profile = match cli.chatgpt_profile.filter(|_| serving) {
         Some(path) => Some(path),
         // Reuse the profile from `browser-login` even when Chrome was enabled
         // by an explicit --chatgpt-chrome flag rather than local settings.
@@ -809,8 +816,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("--chatgpt-chrome and --chatgpt-profile must be supplied together".into()),
     };
     let audit_dir = logging::audit_directory(&root)?;
-    let audit = novagpt_mcp::AuditTrail::persistent(audit_dir.clone())?;
-    let usage = if local.usage_profiler_enabled {
+    let audit = if serving {
+        novagpt_mcp::AuditTrail::persistent(audit_dir.clone())?
+    } else {
+        novagpt_mcp::AuditTrail::default()
+    };
+    let usage = if serving && local.usage_profiler_enabled {
         novagpt_mcp::UsageProfiler::persistent(audit_dir.clone())?
     } else {
         novagpt_mcp::UsageProfiler::disabled()

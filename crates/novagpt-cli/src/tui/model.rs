@@ -28,8 +28,8 @@ pub(super) fn command_label(index: usize, lang: Language) -> &'static str {
     }
 }
 
-pub(super) const CONFIG_ORDER: [usize; 19] = [
-    15, 18, 0, 16, 11, 12, 10, 2, 3, 17, 1, 4, 5, 6, 7, 13, 8, 9, 14,
+pub(super) const CONFIG_ORDER: [usize; 20] = [
+    15, 18, 0, 16, 11, 12, 10, 2, 3, 17, 1, 19, 4, 5, 6, 7, 13, 8, 9, 14,
 ];
 pub(super) fn config_label(index: usize, lang: Language) -> &'static str {
     match index {
@@ -52,6 +52,7 @@ pub(super) fn config_label(index: usize, lang: Language) -> &'static str {
         16 => i18n::Messages::auto_start_mcp(lang),
         17 => i18n::Messages::chatgpt_project_url(lang),
         18 => i18n::Messages::usage_profiler(lang),
+        19 => i18n::Messages::vm_home_path(lang),
         _ => "",
     }
 }
@@ -93,6 +94,7 @@ pub(super) enum Field {
     NgrokDomain,
     NovaSource,
     ProjectUrl,
+    VmHome,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Confirm {
@@ -126,7 +128,7 @@ pub(super) enum Effect {
     Stop,
     InstallNgrok,
     Diagnose(LocalSettings),
-    Inventory,
+    Inventory(LocalSettings),
     AddRoot(PathBuf),
     ValidateChrome(PathBuf),
     Save(LocalSettings, bool),
@@ -311,7 +313,7 @@ impl App {
             })
     }
     pub fn config_len(&self) -> usize {
-        if self.setup { 18 } else { 17 }
+        if self.setup { 19 } else { 18 }
     }
 
     pub fn config_order(&self) -> &'static [usize] {
@@ -728,7 +730,7 @@ impl App {
                 } else {
                     self.busy = true;
                     self.log_localized(Level::Info, i18n::Messages::reading_vm_inventory);
-                    Some(Effect::Inventory)
+                    Some(Effect::Inventory(self.persisted.clone()))
                 }
             }
             4 => {
@@ -879,6 +881,12 @@ impl App {
             Field::NgrokDomain => self.draft.ngrok_domain.clone().unwrap_or_default(),
             Field::NovaSource => String::new(),
             Field::ProjectUrl => self.draft.chatgpt_project_url.clone().unwrap_or_default(),
+            Field::VmHome => self
+                .draft
+                .vm_home
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
         };
         self.input_error = None;
         self.modal = Some(Modal::Edit(field));
@@ -923,6 +931,20 @@ impl App {
                 self.input.clear();
                 self.busy = true;
                 return Some(Effect::LoadNovaSource(folder));
+            }
+            Field::VmHome => {
+                let path = PathBuf::from(value);
+                if !value.is_empty()
+                    && (!path.is_absolute()
+                        || path
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir)))
+                {
+                    self.input_error =
+                        Some("Enter an absolute VM directory without parent traversal.".into());
+                    return None;
+                }
+                self.draft.vm_home = (!value.is_empty()).then_some(path);
             }
             Field::ProjectUrl => {
                 let normalized = if value.is_empty() {
@@ -1058,6 +1080,7 @@ impl App {
                 self.step = (self.step + 1).min(3);
             }
             17 => self.start_edit(Field::ProjectUrl),
+            19 => self.start_edit(Field::VmHome),
             _ => {}
         }
         None

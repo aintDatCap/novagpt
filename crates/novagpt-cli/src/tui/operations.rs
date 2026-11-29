@@ -20,6 +20,7 @@ pub(super) struct Controller {
     browser_login: Option<JoinHandle<()>>,
     agent_browser: Arc<Mutex<Option<novagpt_browser::ChatGptBrowser>>>,
     installer: Option<JoinHandle<()>>,
+    active_vm: Arc<Mutex<Option<novagpt_vm::VmManager>>>,
 }
 impl Controller {
     pub fn new(runtime: Handle, tx: UnboundedSender<OperationEvent>) -> Self {
@@ -31,6 +32,7 @@ impl Controller {
             browser_login: None,
             agent_browser: Arc::new(Mutex::new(None)),
             installer: None,
+            active_vm: Arc::new(Mutex::new(None)),
         }
     }
     fn report(&self, level: Level, message: impl Into<String>) {
@@ -224,18 +226,15 @@ impl Controller {
                 }
             }
             Effect::Stop => self.stop(),
-            Effect::Inventory => {
+            Effect::Inventory(config) => {
                 let tx = self.tx.clone();
+                let active_vm = Arc::clone(&self.active_vm);
                 self.runtime.spawn_blocking(move || {
-                    let result = settings::global_dir()
-                        .map_err(|e| e.to_string())
-                        .and_then(|dir| {
-                            novagpt_vm::VmManager::new(dir.join("vms")).map_err(|e| e.to_string())
-                        })
+                    let result = configured_vm(&config, &active_vm)
                         .and_then(|vm| vm.images().map_err(|e| e.to_string()));
                     let message = OperationEvent::VmInventory(match result {
                         Ok(images) => Ok(images.image_count),
-                        Err(_) => Err("Unable to list VM images; check the local store.".into()),
+                        Err(error) => Err(format!("Unable to list VM images: {error}")),
                     });
                     let _ = tx.send(message);
                 });
@@ -308,31 +307,44 @@ impl Controller {
             }
             Effect::Save(settings, setup) => {
                 let tx = self.tx.clone();
+                let active_vm = Arc::clone(&self.active_vm);
                 self.runtime.spawn_blocking(move || {
-                    let outcome = match settings.save() {
-                        Ok(path) => {
-                            let mut report = format!("Settings saved: {}.", path.display());
-                            if setup {
-                                match install_launcher(&root) {
-                                    Ok(message) => report.push_str(&format!(" {message}")),
-                                    Err(_) => report.push_str(" WARNING: launcher not installed."),
+                    let outcome =
+                        match settings
+                            .validate()
+                            .map_err(|e| e.to_string())
+                            .and_then(|_| {
+                                if settings.vm_enabled {
+                                    configured_vm(&settings, &active_vm)?;
                                 }
-                                match token::resolve() {
-                                    Ok(resolved) => {
-                                        let message = resolved.description();
-                                        let _ =
-                                            tx.send(OperationEvent::TokenPresent(message.clone()));
-                                        report.push_str(&format!(" {message}"));
+                                settings.save().map_err(|e| e.to_string())
+                            }) {
+                            Ok(path) => {
+                                let mut report = format!("Settings saved: {}.", path.display());
+                                if setup {
+                                    match install_launcher(&root) {
+                                        Ok(message) => report.push_str(&format!(" {message}")),
+                                        Err(_) => {
+                                            report.push_str(" WARNING: launcher not installed.")
+                                        }
                                     }
-                                    Err(err) => report.push_str(&format!(
-                                        " WARNING: HTTP token could not be created: {err}"
-                                    )),
+                                    match token::resolve() {
+                                        Ok(resolved) => {
+                                            let message = resolved.description();
+                                            let _ = tx.send(OperationEvent::TokenPresent(
+                                                message.clone(),
+                                            ));
+                                            report.push_str(&format!(" {message}"));
+                                        }
+                                        Err(err) => report.push_str(&format!(
+                                            " WARNING: HTTP token could not be created: {err}"
+                                        )),
+                                    }
                                 }
+                                Ok(report)
                             }
-                            Ok(report)
-                        }
-                        Err(err) => Err(format!("Settings save rejected: {err}")),
-                    };
+                            Err(err) => Err(format!("Settings save rejected: {err}")),
+                        };
                     let _ = tx.send(OperationEvent::Saved { settings, outcome });
                 });
             }
@@ -349,6 +361,7 @@ impl Controller {
         let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config.port);
         let tx = self.tx.clone();
         let agent_browser = Arc::clone(&self.agent_browser);
+        let active_vm = Arc::clone(&self.active_vm);
         let session_runtime = self.runtime.clone();
         // A browser already opened for session history owns the dedicated profile.
         // The server must reuse that same handle instead of launching a second
@@ -368,19 +381,9 @@ impl Controller {
                 let workspaces = novagpt_core::WorkspaceRegistry::new(&root, &config.allowed_roots)
                     .map_err(|_| "Invalid workspace.".to_string())?;
                 let vm = if config.vm_enabled {
-                    Some(
-                        novagpt_vm::VmManager::new(
-                            config.vm_home.clone().unwrap_or(
-                                settings::global_dir()
-                                    .map_err(|_| "Global VM directory unavailable".to_string())?
-                                    .join("vms"),
-                            ),
-                        )
-                        .map_err(|_| "Unable to initialize VM.".to_string())?,
-                    )
-                } else {
-                    None
-                };
+                    Some(novagpt_vm::VmManager::new(config.vm_directory().map_err(|e| e.to_string())?)
+                        .map_err(vm_home_error)?)
+                } else { None };
                 let browser = if config.browser_enabled {
                     let browser = match existing_browser {
                         // Reuse the session-history browser and the same profile.
@@ -456,6 +459,10 @@ impl Controller {
                         });
                     }))
                 }).transpose()?;
+                let agents = agents.map(|manager| match &vm {
+                    Some(vm_manager) => manager.with_vm_manager(vm_manager.clone()),
+                    None => manager,
+                });
                 let resolved = token::resolve()
                     .map_err(|err| format!("HTTP token unavailable: {err}"))?;
                 let _ = tx_info.send(OperationEvent::TokenPresent(resolved.description()));
@@ -484,6 +491,7 @@ impl Controller {
                     if let Ok(mut handle) = agent_browser.lock() {
                         *handle = extras.browser.clone();
                     }
+                    if let Ok(mut handle) = active_vm.lock() { *handle = extras.vm.clone(); }
                     let tx_check = tx.clone();
                     let probe_token = token.clone();
                     let probe = tokio::spawn(async move {
@@ -575,6 +583,7 @@ impl Controller {
                         }
                     };
                     probe.abort();
+                    if let Ok(mut handle) = active_vm.lock() { *handle = None; }
                     if let Ok(mut handle) = agent_browser.lock() {
                         *handle = None;
                     }
@@ -643,6 +652,36 @@ impl Controller {
     }
 }
 
+fn configured_vm(
+    config: &LocalSettings,
+    active: &Mutex<Option<novagpt_vm::VmManager>>,
+) -> Result<novagpt_vm::VmManager, String> {
+    let path = config.vm_directory().map_err(|e| e.to_string())?;
+    if path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+    {
+        return Err(vm_home_error(novagpt_vm::VmError::NotOwned));
+    }
+    if let Some(manager) = active
+        .lock()
+        .map_err(|_| "VM manager unavailable".to_string())?
+        .as_ref()
+        && std::fs::canonicalize(&path).is_ok_and(|canonical| canonical == manager.root())
+    {
+        return Ok(manager.clone());
+    }
+    novagpt_vm::VmManager::new(path).map_err(vm_home_error)
+}
+
+fn vm_home_error(error: novagpt_vm::VmError) -> String {
+    match error {
+        novagpt_vm::VmError::NotOwned => "VM store is not owned by the current NovaGPT format. Select an empty directory; legacy stores are not supported.".into(),
+        novagpt_vm::VmError::Busy => "VM store is locked by another NovaGPT owner. Stop that owner before retrying.".into(),
+        other => format!("Unable to initialize VM: {other}"),
+    }
+}
+
 async fn wait_for_stop(mut stop: tokio::sync::watch::Receiver<bool>) {
     while !*stop.borrow_and_update() {
         if stop.changed().await.is_err() {
@@ -694,5 +733,49 @@ impl Drop for Controller {
         if let Some(task) = self.installer.take() {
             task.abort();
         }
+    }
+}
+
+#[cfg(test)]
+mod vm_store_tests {
+    use super::*;
+
+    #[test]
+    fn configured_vm_requires_explicit_home_and_reuses_active_owner() {
+        let empty = Mutex::new(None);
+        assert!(configured_vm(&LocalSettings::default(), &empty).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let config = LocalSettings {
+            vm_enabled: true,
+            vm_home: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        let owner = configured_vm(&config, &empty).unwrap();
+        let active = Mutex::new(Some(owner));
+        assert!(configured_vm(&config, &empty).is_err_and(|e| e.contains("locked")));
+        let inventory = configured_vm(&config, &active).unwrap();
+        assert_eq!(inventory.images().unwrap().image_count, 0);
+        drop(inventory);
+        drop(active);
+        assert!(configured_vm(&config, &empty).is_ok());
+    }
+
+    #[test]
+    fn legacy_directory_is_rejected_without_adopting_or_deleting_data() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("legacy.vhdx"), b"fixture").unwrap();
+        let config = LocalSettings {
+            vm_enabled: true,
+            vm_home: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        assert!(
+            configured_vm(&config, &Mutex::new(None)).is_err_and(|e| e.contains("legacy stores"))
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("legacy.vhdx")).unwrap(),
+            b"fixture"
+        );
+        assert!(!dir.path().join("novagpt-vm-owner").exists());
     }
 }

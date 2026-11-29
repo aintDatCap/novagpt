@@ -217,6 +217,15 @@ fn config_value(app: &App, index: usize) -> String {
             on(app.draft.usage_profiler_enabled, lang),
             dirty_mark(app.draft.usage_profiler_enabled != app.persisted.usage_profiler_enabled)
         ),
+        19 => format!(
+            "{}{}",
+            app.draft
+                .vm_home
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| Messages::not_set(lang).into()),
+            dirty_mark(app.draft.vm_home != app.persisted.vm_home)
+        ),
         17 => format!(
             "{}{}",
             app.draft
@@ -730,6 +739,7 @@ fn config_help(index: usize, lang: Language) -> &'static str {
         16 => Messages::auto_start_mcp_help(lang),
         17 => Messages::chatgpt_project_url_help(lang),
         18 => Messages::usage_profiler_help(lang),
+        19 => Messages::vm_home_help(lang),
         _ => Messages::next_setup_help(lang),
     }
 }
@@ -777,7 +787,7 @@ fn config(frame: &mut Frame<'_>, app: &App, area: Rect) {
             15 | 18 => Messages::settings_general(lang),
             0 | 16 | 11 | 12 | 10 => Messages::settings_connection(lang),
             2 | 3 | 17 => Messages::settings_browser_heading(lang),
-            1 => Messages::virtual_machines(lang),
+            1 | 19 => Messages::virtual_machines(lang),
             4 | 5 => Messages::authorized_directories(lang),
             6 | 7 | 13 => Messages::import(lang),
             8 | 9 => Messages::apply_changes(lang),
@@ -926,6 +936,7 @@ fn modal(frame: &mut Frame<'_>, app: &App) {
                 Field::NgrokDomain => Messages::ngrok_domain_hostname(lang),
                 Field::NovaSource => Messages::edit_novagpt_source_path(lang),
                 Field::ProjectUrl => Messages::chatgpt_project_url(lang),
+                Field::VmHome => Messages::vm_home_path(lang),
             };
             (
                 title.into(),

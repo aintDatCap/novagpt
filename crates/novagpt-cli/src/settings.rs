@@ -40,7 +40,7 @@ pub struct LocalSettings {
     pub port: u16,
     pub allowed_roots: Vec<PathBuf>,
     pub vm_enabled: bool,
-    /// Optional user-approved VM store. If absent, use the private per-user default.
+    /// Explicit user-approved VM store. Required when initializing VM support.
     pub vm_home: Option<PathBuf>,
     pub browser_enabled: bool,
     pub chrome_executable: Option<PathBuf>,
@@ -194,6 +194,9 @@ fn save_to(settings: &LocalSettings, dir: &Path) -> io::Result<PathBuf> {
     Ok(file)
 }
 impl LocalSettings {
+    pub fn vm_directory(&self) -> io::Result<PathBuf> {
+        self.vm_home.clone().ok_or_else(|| invalid("Choose a VM storage directory in Settings or use vm-set-home; implicit legacy stores are not supported"))
+    }
     pub fn validate(&self) -> io::Result<()> {
         if self.version != 1 || self.port == 0 || self.allowed_roots.len() > 16 {
             return Err(invalid("invalid version, port or allowed root count"));

@@ -374,6 +374,8 @@ messages! {
         not_saved: { en: "not saved", it: "non salvata" },
         http_port: { en: "HTTP port", it: "Porta HTTP" },
         enable_vm: { en: "Enable VM", it: "Abilita VM" },
+        vm_home_path: { en: "VM storage directory", it: "Directory archivio VM" },
+        vm_home_help: { en: "Choose an empty or current NovaGPT-owned directory. A path is required to enable VMs. Save and restart MCP.", it: "Scegli una directory vuota o di proprieta di NovaGPT. Il percorso e obbligatorio per abilitare le VM. Salva e riavvia MCP." },
         server_ready: { en: "MCP ready", it: "MCP pronto" },
         source_2: { en: "Source: ", it: "Sorgente: " },
         tab_activity: { en: " Activity ", it: " Attività " },

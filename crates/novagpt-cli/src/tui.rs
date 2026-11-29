@@ -883,7 +883,12 @@ mod tests {
         a.config = 2;
         t.draw(|f| render::draw(f, &a)).unwrap();
         assert!(screen(&t).contains("BROWSER"));
-        assert!(shown.contains("APPLY CHANGES"));
+        a.config = 19;
+        t.draw(|f| render::draw(f, &a)).unwrap();
+        assert!(screen(&t).contains("VM storage directory"));
+        a.config = 8;
+        t.draw(|f| render::draw(f, &a)).unwrap();
+        assert!(screen(&t).contains("APPLY CHANGES"));
 
         a.tab = 0;
         t.draw(|f| render::draw(f, &a)).unwrap();
@@ -1190,6 +1195,35 @@ mod tests {
             a.tab, 0,
             "subagent sessions open a browser tab, not the chat page"
         );
+    }
+
+    #[test]
+    fn vm_home_edit_rejects_relative_paths_and_can_clear_old_selection() {
+        let mut a = app();
+        a.tab = 2;
+        a.config = 19;
+        assert!(a.key(key(KeyCode::Enter)).is_none());
+        assert!(matches!(a.modal, Some(Modal::Edit(model::Field::VmHome))));
+        for ch in "relative/vms".chars() {
+            a.key(key(KeyCode::Char(ch)));
+        }
+        a.key(key(KeyCode::Enter));
+        assert!(a.input_error.is_some());
+        while !a.input.is_empty() {
+            a.key(key(KeyCode::Backspace));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for ch in dir.path().to_string_lossy().chars() {
+            a.key(key(KeyCode::Char(ch)));
+        }
+        a.key(key(KeyCode::Enter));
+        assert_eq!(a.draft.vm_home.as_deref(), Some(dir.path()));
+        a.key(key(KeyCode::Enter));
+        while !a.input.is_empty() {
+            a.key(key(KeyCode::Backspace));
+        }
+        a.key(key(KeyCode::Enter));
+        assert!(a.draft.vm_home.is_none());
     }
 
     #[test]

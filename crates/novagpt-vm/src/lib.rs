@@ -264,7 +264,10 @@ impl VmManager {
             .open(&lease_path)?;
         lease.try_lock_exclusive().map_err(|error| {
             // fs2 reports lock contention with a platform-specific OS error.
-            if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            if error.kind() == std::io::ErrorKind::WouldBlock
+                || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+                || (cfg!(windows) && error.raw_os_error() == Some(33))
+            {
                 VmError::Busy
             } else {
                 VmError::Io(error)
