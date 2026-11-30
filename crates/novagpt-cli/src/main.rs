@@ -305,7 +305,7 @@ enum Command {
         #[arg(long)]
         image: Option<String>,
     },
-    /// List owned disposable VM forks and their current state.
+    /// List owned VM forks and registered persistent guests with current state.
     VmList,
     /// Read the status of an owned disposable fork.
     VmForkStatus {

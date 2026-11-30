@@ -109,6 +109,80 @@ impl VmManager {
         Ok(entry)
     }
 
+    /// Local UI only. Persistent guests are never disposable forks.
+    pub async fn local_libvirt_power(&self, id: &str, start: bool) -> VmResult<VmStatus> {
+        #[cfg(target_os = "linux")]
+        {
+            let _guard = self.inner.commands.lock().await;
+            let entry = self.checked_libvirt_entry(id).await?;
+            let current = status(&entry, "status").await?.instance.state;
+            let expected = if start {
+                VmState::Stopped
+            } else {
+                VmState::Running
+            };
+            if current != expected {
+                return Err(VmError::Busy);
+            }
+            let uuid = entry.uuid.to_string();
+            let command = if start { "start" } else { "shutdown" };
+            virsh(&[command, &uuid]).await?;
+            let target = if start {
+                VmState::Running
+            } else {
+                VmState::Stopped
+            };
+            let began = std::time::Instant::now();
+            loop {
+                // Recheck identity/disk before trusting the observed state.
+                let checked = self.checked_libvirt_entry(id).await?;
+                let result = status(&checked, command).await?;
+                if result.instance.state == target {
+                    return Ok(result);
+                }
+                if began.elapsed() >= std::time::Duration::from_secs(30) {
+                    return Err(VmError::Timeout);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (id, start);
+            Err(VmError::Unsupported("Linux user-session libvirt only"))
+        }
+    }
+
+    /// List pre-existing libvirt snapshots without changing them.
+    pub async fn local_libvirt_snapshots(
+        &self,
+        id: &str,
+    ) -> VmResult<crate::snapshots::VmSnapshotList> {
+        #[cfg(target_os = "linux")]
+        {
+            let _guard = self.inner.commands.lock().await;
+            let entry = self.checked_libvirt_entry(id).await?;
+            let output = virsh(&["snapshot-list", &entry.uuid.to_string(), "--name"]).await?;
+            let mut snapshots = Vec::new();
+            for name in output.lines().filter(|line| !line.is_empty()) {
+                if !crate::valid_name(name, 80) || snapshots.len() >= 256 {
+                    return Err(VmError::InvalidData);
+                }
+                snapshots.push(crate::snapshots::VmSnapshot { name: name.into() });
+            }
+            Ok(crate::snapshots::VmSnapshotList {
+                action: "snapshot_list",
+                id: id.into(),
+                snapshots,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = id;
+            Err(VmError::Unsupported("Linux user-session libvirt only"))
+        }
+    }
+
     pub(crate) async fn libvirt_status(&self, id: &str) -> VmResult<VmStatus> {
         #[cfg(target_os = "linux")]
         {

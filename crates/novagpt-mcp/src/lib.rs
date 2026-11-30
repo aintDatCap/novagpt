@@ -1622,7 +1622,7 @@ impl NovaMcp {
     }
 
     #[tool(
-        description = "Manage owned disposable VM forks: images/list/create/status/start/stop/eject_iso/destroy. List returns the registered disposable instances and their live state. Images also lists explicitly registered persistent libvirt guests; use their libvirt- UUID IDs with status only. Stop is graceful by default; force=true explicitly kills the disposable guest. Create accepts an optional human-approved installer_iso name, networks=[nat,none,listen:SEGMENT,connect:SEGMENT], up to four NICs; optional private display and guest_agent. Linux QEMU networking never modifies host interfaces. VM support must be enabled in settings or by --vm-home."
+        description = "Manage owned disposable VM forks: images/list/create/status/start/stop/eject_iso/destroy. List returns owned disposable instances and explicitly registered persistent libvirt guests with live state. Images lists persistent guests separately; use their libvirt- UUID IDs with status only. Stop is graceful by default; force=true explicitly kills the disposable guest. Create accepts an optional human-approved installer_iso name, networks=[nat,none,listen:SEGMENT,connect:SEGMENT], up to four NICs; optional private display and guest_agent. Linux QEMU networking never modifies host interfaces. VM support must be enabled in settings or by --vm-home."
     )]
     async fn vm(&self, Parameters(args): Parameters<VmArgs>) -> CallToolResult {
         let response =

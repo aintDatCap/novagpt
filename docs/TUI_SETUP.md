@@ -37,7 +37,7 @@ The session index (`chat-sessions.json`) is owner-private and contains only opaq
 
 ## VMs
 
-Enable VMs in Settings and save. The VMs page lists registered disposable instances and approved base images. Use `r` to refresh, `s` to start, `p` for graceful shutdown, `f` for forced shutdown, `t` to restart, `d` to delete, `l` to list snapshots, `c` to create a snapshot, `a` to restore one, and `n` to create a fork of the selected approved base. Destructive operations require confirmation. Snapshot support depends on the backend and firmware. Stop MCP before modifying VMs from this page; read-only inventory remains available while MCP owns the manager. Import images and prepare installation media using the local CLI.
+Enable VMs in Settings and save. The VMs page lists registered disposable instances and approved base images. Use `r` to refresh, `s` to start, `p` for graceful shutdown, `f` for forced shutdown, `t` to restart, `d` to delete, `l` to list snapshots, `c` to create a snapshot, `a` to restore one, and `n` to create a fork of the selected approved base. Destructive operations require confirmation. Snapshot support depends on the backend and firmware. Stop MCP before modifying VMs from this page; read-only inventory remains available while MCP owns the manager. Explicitly registered persistent libvirt guests appear separately by name, support local start (`s`), graceful shutdown (`p`) and viewing existing snapshots (`l`), and cannot be deleted or reverted from this tab. Import images and prepare installation media using the local CLI.
 
 ## Settings
 

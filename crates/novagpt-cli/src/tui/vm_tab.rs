@@ -164,6 +164,19 @@ impl VmTab {
         }
         let action = if let Some(vm) = self.inventory.instances.get(self.selected) {
             let id = vm.id.clone();
+            if id.starts_with("libvirt-") {
+                let action = match key {
+                    KeyCode::Char('s') if vm.state == VmState::Stopped => Action::Start(id),
+                    KeyCode::Char('p') if vm.state == VmState::Running => Action::Graceful(id),
+                    KeyCode::Char('l') => Action::List(id),
+                    KeyCode::Char('s' | 'p' | 'f' | 't' | 'd' | 'c') => {
+                        self.error = Some("unsupported".into());
+                        return None;
+                    }
+                    _ => return None,
+                };
+                return self.request(config, server, action);
+            }
             match key {
                 KeyCode::Char('s') if vm.state == VmState::Stopped => Action::Start(id),
                 KeyCode::Char('p') if vm.state == VmState::Running => Action::Graceful(id),
@@ -198,6 +211,12 @@ impl VmTab {
             }
             Action::Create(image.name.clone())
         } else if let Some((id, names)) = &self.inventory.snapshots {
+            if id.starts_with("libvirt-") {
+                if matches!(key, KeyCode::Char('a' | 'd')) {
+                    self.error = Some("unsupported".into());
+                }
+                return None;
+            }
             let name = names
                 .get(self.selected - self.inventory.instances.len() - self.inventory.images.len())?
                 .clone();
@@ -230,11 +249,19 @@ pub(super) async fn execute(vm: VmManager, action: Action) -> Result<Inventory, 
         let snapshots = match action {
             Action::Refresh => None,
             Action::Start(id) => {
-                vm.start(&id).await?;
+                if id.starts_with("libvirt-") {
+                    vm.local_libvirt_power(&id, true).await?;
+                } else {
+                    vm.start(&id).await?;
+                }
                 None
             }
             Action::Graceful(id) => {
-                vm.graceful_stop(&id).await?;
+                if id.starts_with("libvirt-") {
+                    vm.local_libvirt_power(&id, false).await?;
+                } else {
+                    vm.graceful_stop(&id).await?;
+                }
                 None
             }
             Action::Force(id) => {
@@ -261,7 +288,11 @@ pub(super) async fn execute(vm: VmManager, action: Action) -> Result<Inventory, 
                 vm.destroy(&id).await?;
                 None
             }
-            Action::List(id) => Some(vm.snapshot_list(&id).await?),
+            Action::List(id) => Some(if id.starts_with("libvirt-") {
+                vm.local_libvirt_snapshots(&id).await?
+            } else {
+                vm.snapshot_list(&id).await?
+            }),
             Action::Snapshot(id, name) => Some(vm.snapshot_create(&id, &name).await?),
             Action::Restore(id, name) => Some(vm.snapshot_restore(&id, &name).await?),
             Action::DeleteSnapshot(id, name) => Some(vm.snapshot_delete(&id, &name).await?),
@@ -311,7 +342,15 @@ pub(super) fn render(
             VmState::Stopped => tr(lang, "stopped", "spenta"),
             VmState::Failed => tr(lang, "failed", "errore"),
         };
-        let label = if area.width < 68 {
+        let label = if vm.id.starts_with("libvirt-") {
+            format!(
+                "{} {} • {status} • {} CPU / {} MiB",
+                tr(lang, "Persistent", "Persistente"),
+                vm.image,
+                vm.cpus,
+                vm.memory_mb
+            )
+        } else if area.width < 68 {
             format!(
                 "{status} • {}\n{} • {:?} • {} CPU / {} MiB",
                 vm.id, vm.image, vm.backend, vm.cpus, vm.memory_mb
@@ -404,42 +443,84 @@ pub(super) fn render(
             )
         )
     } else if let Some(vm) = tab.inventory.instances.get(tab.selected) {
-        let mut keys = match (vm.backend, vm.state) {
-            (_, VmState::Running) => tr(
-                lang,
-                "P graceful stop • F force stop • T graceful restart • D delete",
-                "P spegni • F forza arresto • T riavvia • D elimina",
-            )
-            .to_owned(),
-            (_, VmState::Stopped) => {
-                tr(lang, "S start • D delete", "S avvia • D elimina").to_owned()
+        let mut keys = if vm.id.starts_with("libvirt-") {
+            match vm.state {
+                VmState::Stopped => tr(
+                    lang,
+                    "S start • L list existing snapshots",
+                    "S avvia • L elenca snapshot esistenti",
+                ),
+                VmState::Running => tr(
+                    lang,
+                    "P graceful stop • L list existing snapshots",
+                    "P spegni • L elenca snapshot esistenti",
+                ),
+                _ => tr(
+                    lang,
+                    "L list existing snapshots",
+                    "L elenca snapshot esistenti",
+                ),
             }
-            _ => tr(
-                lang,
-                "D delete • power controls unsupported in this state/backend",
-                "D elimina • comandi di alimentazione non supportati",
-            )
-            .to_owned(),
-        };
-        keys.push_str(if snapshot_supported(vm, &tab.inventory.images) {
-            tr(
-                lang,
-                "\nL list snapshots • C create offline snapshot",
-                "\nL elenca snapshot • C crea snapshot offline",
-            )
+            .to_owned()
         } else {
-            tr(
+            match (vm.backend, vm.state) {
+                (_, VmState::Running) => tr(
+                    lang,
+                    "P graceful stop • F force stop • T graceful restart • D delete",
+                    "P spegni • F forza arresto • T riavvia • D elimina",
+                )
+                .to_owned(),
+                (_, VmState::Stopped) => {
+                    tr(lang, "S start • D delete", "S avvia • D elimina").to_owned()
+                }
+                _ => tr(
+                    lang,
+                    "D delete • power controls unsupported in this state/backend",
+                    "D elimina • comandi di alimentazione non supportati",
+                )
+                .to_owned(),
+            }
+        };
+        if vm.id.starts_with("libvirt-") {
+            keys.push_str(tr(
                 lang,
-                "\nSnapshots require stopped QEMU (legacy or supported Linux UEFI)",
-                "\nSnapshot: serve QEMU spenta (legacy o Linux UEFI supportata)",
-            )
-        });
+                "\nPersistent VM: deletion and snapshot changes require libvirt.",
+                "\nVM persistente: eliminazione e modifiche snapshot richiedono libvirt.",
+            ));
+        } else {
+            keys.push_str(if snapshot_supported(vm, &tab.inventory.images) {
+                tr(
+                    lang,
+                    "\nL list snapshots • C create offline snapshot",
+                    "\nL elenca snapshot • C crea snapshot offline",
+                )
+            } else {
+                tr(
+                    lang,
+                    "\nSnapshots require stopped QEMU (legacy or supported Linux UEFI)",
+                    "\nSnapshot: serve QEMU spenta (legacy o Linux UEFI supportata)",
+                )
+            });
+        }
         keys
     } else if tab.selected < tab.inventory.instances.len() + tab.inventory.images.len() {
         tr(
             lang,
             "N create and start from approved base (default resources)",
             "N crea e avvia dalla base approvata (risorse predefinite)",
+        )
+        .to_owned()
+    } else if tab.len() > 0
+        && tab
+            .inventory
+            .snapshots
+            .as_ref()
+            .is_some_and(|(id, _)| id.starts_with("libvirt-"))
+    {
+        tr(
+            lang,
+            "Existing libvirt snapshot (read-only)",
+            "Snapshot libvirt esistente (sola lettura)",
         )
         .to_owned()
     } else if tab.len() > 0 {
@@ -542,6 +623,49 @@ mod tests {
             assert!(tab.request(&config, server, Action::Refresh).is_some());
         }
     }
+    #[test]
+    fn persistent_guests_cannot_be_destroyed_or_reverted_from_tab() {
+        let config = LocalSettings {
+            vm_enabled: true,
+            ..Default::default()
+        };
+        let id = "libvirt-12345678-1234-1234-1234-123456789abc".to_owned();
+        let mut tab = VmTab::default();
+        tab.inventory.instances.push(VmInstance {
+            id: id.clone(),
+            image: "persistent".into(),
+            backend: VmBackend::Qemu,
+            state: VmState::Stopped,
+            cpus: 2,
+            memory_mb: 4096,
+            installer_iso: None,
+            qemu_pid: None,
+            qemu_start_ticks: None,
+        });
+        for key in ['d', 'f', 'c'] {
+            assert!(
+                tab.key(KeyCode::Char(key), &config, ServerState::Stopped)
+                    .is_none()
+            );
+            assert!(tab.pending.is_none());
+            assert!(!tab.busy);
+        }
+        tab.inventory.snapshots = Some((id, vec!["baseline".into()]));
+        tab.selected = 1;
+        for key in ['a', 'd'] {
+            assert!(
+                tab.key(KeyCode::Char(key), &config, ServerState::Stopped)
+                    .is_none()
+            );
+            assert!(tab.pending.is_none());
+        }
+        tab.selected = 0;
+        assert!(
+            tab.key(KeyCode::Char('l'), &config, ServerState::Running)
+                .is_some()
+        );
+    }
+
     #[test]
     fn destructive_confirmation_rechecks_server() {
         let mut tab = VmTab {

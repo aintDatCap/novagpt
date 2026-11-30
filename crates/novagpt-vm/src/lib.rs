@@ -672,7 +672,7 @@ impl VmManager {
         })
     }
 
-    /// Inventory of disposable forks in this home, never arbitrary host VMs.
+    /// Inventory of owned forks and explicitly registered persistent domains.
     pub async fn instances(&self) -> VmResult<Vec<VmInstance>> {
         let _serial = self.inner.commands.lock().await;
         let parent = self.root().join("instances");
@@ -697,6 +697,9 @@ impl VmManager {
         let mut instances = Vec::with_capacity(ids.len());
         for id in ids {
             instances.push(self.status(&id).await?.instance);
+        }
+        for domain in self.registered_domains()? {
+            instances.push(self.libvirt_status(&domain.id).await?.instance);
         }
         Ok(instances)
     }
