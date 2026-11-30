@@ -2,6 +2,21 @@
 
 **Status: PARTIAL.** These optional NovaGPT capabilities require further live platform testing. This page names what actually works and what remains unfinished.
 
+## VM management in 0.7.0
+
+The new VMs page manages registered disposable instances and approved base images. It supports inventory refresh, create from a base, start, graceful/forced stop, restart, destroy, and supported offline snapshot operations. Mutations from the page require MCP to be stopped; inventory can share the running server's VM manager. Persistent installer guests are still managed using their separate local CLI workflows.
+
+The default store is `$XDG_STATE_HOME/NovaGPT/vm-store` (fallback `~/.local/state/NovaGPT/vm-store`) on Linux and `%LOCALAPPDATA%\NovaGPT\vm-store` on Windows. Set a persistent override using `novagpt vm-set-home --path PATH` or Settings; use `--vm-home PATH` for one invocation. VM MCP access remains opt-in. Existing stores are not migrated automatically.
+
+Local provisioning commands:
+
+- `novagpt vm-list`: inspect disposable instances.
+- `novagpt vm-prepare-ubuntu --name ubuntu-auto --iso /path/to/ubuntu.iso --password-hash-file /private/password.hash`: Linux native remaster for supported Ubuntu Server media (requires Python 3 and xorriso). Register a blank base and fork with the prepared ISO.
+- `novagpt vm-cloud-seed --name cloud-seed --ssh-public-key /path/to/id_ed25519.pub`: generate and register a NoCloud seed ISO; attach it to a fork of a compatible approved cloud image.
+- `novagpt vm-render-profile --os debian --erase-guest-disk virtio --password-hash-file /private/password.hash --output /private/new-answer-directory`: generate validated installer files locally. Fedora, Rocky and Alma use Kickstart. Arch requires pre-mounted partitions; Alpine requires interactive installation steps.
+
+These commands do not download images, execute guest installations automatically, or prove that a guest booted successfully. Debian/Kickstart media integration, complete Arch/Alpine/CachyOS automation, a TUI provisioning wizard, and Hyper-V fork/TPM checkpoints remain unfinished. Linux UEFI offline checkpoints preserve both the overlay and firmware variables and require a supported atomic directory exchange; UEFI promotion is not supported.
+
 ## Module ownership
 
 | Component | Rust crate | Current behavior |
@@ -34,7 +49,7 @@ On Linux the local CLI accepts approved `.qcow2` bases and ISO images. QEMU atte
 
 ## Linux QEMU managed VM lab (2026-11-18, partially verified)
 
-The optional VM store is explicitly selected with `--vm-home`; it must be **dedicated, outside agent-writable workspace roots, and never a personal or production VM directory**. A cross-process exclusive lease blocks two NovaGPT managers from claiming the same home simultaneously. To run the human-only import/blank-base CLI commands, first stop the MCP process using that home, then restart it with the same home. Existing bases are checksummed and immutable; QCOW2 bases with external backing/data file references are rejected. Stopped QCOW2 fork overlays are re-attested on start and before snapshot operations: their exact backing image must remain the owned, approved base, so an altered overlay pointing at another host file is rejected.
+The optional VM store defaults to the per-user path above and can be overridden with `--vm-home`; it must be **dedicated, outside agent-writable workspace roots, and never a personal or production VM directory**. A cross-process exclusive lease blocks two NovaGPT managers from claiming the same home simultaneously. To run the human-only import/blank-base CLI commands, first stop the MCP process using that home, then restart it with the same home. Existing bases are checksummed and immutable; QCOW2 bases with external backing/data file references are rejected. Stopped QCOW2 fork overlays are re-attested on start and before snapshot operations: their exact backing image must remain the owned, approved base, so an altered overlay pointing at another host file is rejected.
 
 ### Human-approved installation media and blank bases
 
@@ -57,7 +72,7 @@ The new MCP tools `vm_image` and `vm_iso` list approved names only. From the res
  "cpus":4,"memory_mb":8192,"networks":["none"],"display":true,"guest_agent":true}
 ```
 
-This is an example of the **`vm` tool arguments**, not a shell command. `networks:["none"]` provides no NIC and no internet egress; select `["nat"]` explicitly when installation needs network access. New QEMU forks run with a private Unix QMP monitor, virtual USB keyboard/tablet, optional VNC socket and a virtio Guest Agent channel. The guest OS must still be installed via its own installer; install and enable `qemu-guest-agent` **inside** the Linux guest (Ubuntu/Arch/CachyOS package instructions vary). The channel being present does not mean the guest service is ready. System ISO installation, user account creation, guest-agent package installation, desktop login and guest network configuration are **not yet unattended**.
+This is an example of the **`vm` tool arguments**, not a shell command. `networks:["none"]` provides no NIC and no internet egress; select `["nat"]` explicitly when installation needs network access. New QEMU forks run with a private Unix QMP monitor, virtual USB keyboard/tablet, optional VNC socket and a virtio Guest Agent channel. The guest OS must still be installed via its own installer; install and enable `qemu-guest-agent` **inside** the Linux guest (Ubuntu/Arch/CachyOS package instructions vary). The channel being present does not mean the guest service is ready. The generic ISO workflow is manual; the Ubuntu remaster and installer-profile commands above provide separate provisioning options. Guest-agent installation and guest readiness still require verification.
 
 Once the OS installer finishes, call `vm` `{"action":"stop","id":"vm-..."}` to request ACPI power-off (up to 10 seconds). If it does not stop, a deliberate `{"action":"stop","id":"vm-...","force":true}` terminates the disposable QEMU process but gives **only crash-consistent disks**. While stopped, call `{"action":"eject_iso","id":"vm-..."}` and then `{"action":"start","id":"vm-..."}`. Retain the instance ID returned by `create`.
 
@@ -75,7 +90,7 @@ Once the OS installer finishes, call `vm` `{"action":"stop","id":"vm-..."}` to r
 {"action":"promote","id":"vm-...","name":"wireguard-ready","image":"ubuntu-wireguard"}
 ```
 
-A worker can then request `subagent_spawn` with `vm_image="ubuntu-wireguard"`, causing a disposable QCOW2 fork of that approved image with cleanup on worker completion/cancellation (cleanup failure remains visible). The snapshot conversion is deliberately full/flattened once; subsequent forks share the immutable base incrementally. **UEFI VARS and TPM state are not captured by QCOW2 internal snapshots**: UEFI/TPM snapshot/restore/promote requests are rejected. A forced stop is crash-consistent, not a guest filesystem quiesce, so reboot and verify the filesystem/application state before promoting a meaningful environment.
+A worker can then request `subagent_spawn` with `vm_image="ubuntu-wireguard"`, causing a disposable QCOW2 fork of that approved image with cleanup on worker completion/cancellation (cleanup failure remains visible). The snapshot conversion is deliberately full/flattened once; subsequent forks share the immutable base incrementally. **UEFI VARS and TPM state are not captured by QCOW2 internal snapshots**. Linux UEFI uses a separate offline checkpoint implementation; TPM snapshots and UEFI promotion remain rejected. A forced stop is crash-consistent, not a guest filesystem quiesce, so reboot and verify the filesystem/application state before promoting a meaningful environment.
 
 ### Network policy and resource boundaries
 
@@ -147,7 +162,7 @@ The real Ubuntu 26.04.1 media remaster and WSL GRUB tests passed on Windows; a f
 
 ### Promote a Windows installer and fork immutable bases (Windows host)
 
-The local CLI can flatten a trusted powered-off installer VM into an approved image. To make this VM store available to the running MCP server and to VM-backed subagents, select it once with `novagpt vm-set-home --path E:\novagptvm` and restart the server. Choose an empty directory or a current NovaGPT-owned store (with its ownership marker). Legacy unmarked stores are rejected; there is no automatic migration or adoption. Enabling VM support requires an explicit storage path: there is no implicit default or legacy path fallback. The Settings page also supports editing the VM storage path. Windows local installer creation, status, boot, checkpoints and ISO promotion use a separate exclusive installer lease, so they can coexist with the MCP runtime lease. The runtime remains exclusive for disposable fork management. Linux and local commands using the runtime lease still require stopping the other owner. Never delete a lease file to bypass contention. This changes the per-user VM home setting without copying or moving any images. The explicit `--vm-home` CLI flag still overrides the saved selection for individual commands.
+The local CLI can flatten a trusted powered-off installer VM into an approved image. To make this VM store available to the running MCP server and to VM-backed subagents, select it once with `novagpt vm-set-home --path E:\novagptvm` and restart the server. Choose an empty directory or a current NovaGPT-owned store (with its ownership marker). Legacy unmarked stores are rejected; there is no automatic migration or adoption. Enabling VM support without an explicit storage path uses the new per-user default; there is no implicit legacy path fallback. The Settings page also supports editing the VM storage path. Windows local installer creation, status, boot, checkpoints and ISO promotion use a separate exclusive installer lease, so they can coexist with the MCP runtime lease. The runtime remains exclusive for disposable fork management. Linux and local commands using the runtime lease still require stopping the other owner. Never delete a lease file to bypass contention. This changes the per-user VM home setting without copying or moving any images. The explicit `--vm-home` CLI flag still overrides the saved selection for individual commands.
 
 The local CLI can then promote and fork an installer:
 

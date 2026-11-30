@@ -73,6 +73,44 @@ fn omitted_root_uses_cwd_for_explicit_stdio_transport() {
 }
 
 #[test]
+fn vm_list_uses_default_store_and_respects_cli_override_without_enabling_mcp() {
+    let workspace = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let explicit = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_novagpt"))
+            .arg("--root")
+            .arg(workspace.path())
+            .env(
+                if cfg!(windows) {
+                    "LOCALAPPDATA"
+                } else {
+                    "XDG_STATE_HOME"
+                },
+                state.path(),
+            )
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(run(&["vm-list"]), json!([]));
+    let default = state.path().join("NovaGPT").join("vm-store");
+    assert!(default.join("novagpt-vm-owner").is_file());
+    assert_eq!(
+        run(&["--vm-home", explicit.path().to_str().unwrap(), "vm-list"]),
+        json!([])
+    );
+    assert!(explicit.path().join("novagpt-vm-owner").is_file());
+    assert_eq!(run(&["doctor", "--json"])["vm_configured"], false);
+}
+
+#[test]
 fn different_workspaces_use_same_global_settings_without_local_config() {
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();

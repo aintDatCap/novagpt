@@ -36,6 +36,9 @@ fn explicitly_enabled_vm_inventory_is_reachable_over_real_mcp_stdio() {
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
                 "name":"vm","arguments":{"action":"images"}
             }}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
+                "name":"vm","arguments":{"action":"list"}
+            }}),
         ] {
             writeln!(input, "{message}").expect("request");
         }
@@ -58,6 +61,15 @@ fn explicitly_enabled_vm_inventory_is_reachable_over_real_mcp_stdio() {
     assert_eq!(response["result"]["structuredContent"]["action"], "images");
     assert_eq!(response["result"]["structuredContent"]["image_count"], 0);
     assert_eq!(response["result"]["isError"], false);
+    let inventory = replies
+        .iter()
+        .find(|value| value["id"] == 3)
+        .expect("vm list response");
+    assert_eq!(inventory["result"]["isError"], false);
+    assert_eq!(
+        inventory["result"]["structuredContent"]["instances"],
+        json!([])
+    );
 }
 
 use std::{

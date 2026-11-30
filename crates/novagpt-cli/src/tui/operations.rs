@@ -226,6 +226,29 @@ impl Controller {
                 }
             }
             Effect::Stop => self.stop(),
+            Effect::VmTab(config, action) => {
+                let tx = self.tx.clone();
+                let active_vm = Arc::clone(&self.active_vm);
+                // No per-instance lease proof is available to this local UI.
+                // Reject mutation while the server is alive, including startup/shutdown.
+                if action.mutates()
+                    && (self.server.as_ref().is_some_and(|h| !h.is_finished())
+                        || active_vm.lock().map_or(true, |v| v.is_some()))
+                {
+                    let _ = tx.send(OperationEvent::VmTabLoaded(Err("locked".into())));
+                } else {
+                    self.runtime.spawn(async move {
+                        let result =
+                            tokio::task::spawn_blocking(move || configured_vm(&config, &active_vm))
+                                .await;
+                        let result = match result {
+                            Ok(Ok(vm)) => super::vm_tab::execute(vm, action).await,
+                            _ => Err("home".into()),
+                        };
+                        let _ = tx.send(OperationEvent::VmTabLoaded(result));
+                    });
+                }
+            }
             Effect::Inventory(config) => {
                 let tx = self.tx.clone();
                 let active_vm = Arc::clone(&self.active_vm);
@@ -656,6 +679,9 @@ fn configured_vm(
     config: &LocalSettings,
     active: &Mutex<Option<novagpt_vm::VmManager>>,
 ) -> Result<novagpt_vm::VmManager, String> {
+    if !config.vm_enabled {
+        return Err("VMs are disabled in saved settings.".into());
+    }
     let path = config.vm_directory().map_err(|e| e.to_string())?;
     if path
         .symlink_metadata()
@@ -741,7 +767,7 @@ mod vm_store_tests {
     use super::*;
 
     #[test]
-    fn configured_vm_requires_explicit_home_and_reuses_active_owner() {
+    fn configured_vm_requires_enablement_and_reuses_active_owner() {
         let empty = Mutex::new(None);
         assert!(configured_vm(&LocalSettings::default(), &empty).is_err());
         let dir = tempfile::tempdir().unwrap();

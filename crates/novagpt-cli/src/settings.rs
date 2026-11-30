@@ -40,7 +40,7 @@ pub struct LocalSettings {
     pub port: u16,
     pub allowed_roots: Vec<PathBuf>,
     pub vm_enabled: bool,
-    /// Explicit user-approved VM store. Required when initializing VM support.
+    /// Optional override of the private, per-user VM store.
     pub vm_home: Option<PathBuf>,
     pub browser_enabled: bool,
     pub chrome_executable: Option<PathBuf>,
@@ -195,7 +195,10 @@ fn save_to(settings: &LocalSettings, dir: &Path) -> io::Result<PathBuf> {
 }
 impl LocalSettings {
     pub fn vm_directory(&self) -> io::Result<PathBuf> {
-        self.vm_home.clone().ok_or_else(|| invalid("Choose a VM storage directory in Settings or use vm-set-home; implicit legacy stores are not supported"))
+        match &self.vm_home {
+            Some(path) => Ok(path.clone()),
+            None => Ok(global_dir()?.join("vm-store")),
+        }
     }
     pub fn validate(&self) -> io::Result<()> {
         if self.version != 1 || self.port == 0 || self.allowed_roots.len() > 16 {
@@ -428,6 +431,24 @@ mod tests {
         );
         saved.vm_home = Some(PathBuf::from("relative/vms"));
         assert!(saved.validate().is_err());
+    }
+
+    #[test]
+    fn default_vm_home_is_private_per_user_and_overridable() {
+        let mut settings = LocalSettings::default();
+        assert_eq!(
+            settings.vm_directory().unwrap(),
+            global_dir().unwrap().join("vm-store")
+        );
+        assert!(!settings.vm_enabled);
+        let store = tempfile::tempdir().unwrap();
+        settings.vm_home = Some(store.path().to_path_buf());
+        assert_eq!(settings.vm_directory().unwrap(), store.path());
+        settings.vm_home = None;
+        assert_eq!(
+            settings.vm_directory().unwrap(),
+            global_dir().unwrap().join("vm-store")
+        );
     }
 
     #[cfg(unix)]

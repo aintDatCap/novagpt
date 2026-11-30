@@ -1,15 +1,19 @@
 //! Opt-in disposable VM management. Never touches other application VM state.
+mod cloud_seed;
 pub mod image_promotion;
 pub mod iso;
 mod libvirt;
 pub mod linux_qemu;
 #[cfg(target_os = "linux")]
 mod process_identity;
+pub mod provisioning;
 #[cfg(unix)]
 pub mod qga;
 #[cfg(unix)]
 pub mod qmp;
 pub mod snapshots;
+#[cfg(target_os = "linux")]
+mod ubuntu_unattend;
 #[cfg(windows)]
 pub mod windows_direct;
 pub mod windows_guest;
@@ -668,23 +672,42 @@ impl VmManager {
         })
     }
 
+    /// Inventory of disposable forks in this home, never arbitrary host VMs.
+    pub async fn instances(&self) -> VmResult<Vec<VmInstance>> {
+        let _serial = self.inner.commands.lock().await;
+        let parent = self.root().join("instances");
+        if fs::canonicalize(&parent)? != parent {
+            return Err(VmError::NotOwned);
+        }
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(&parent)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() || entry.file_type()?.is_symlink() {
+                return Err(VmError::NotOwned);
+            }
+            let name = entry.file_name();
+            let id = name.to_str().ok_or(VmError::NotOwned)?;
+            self.load_instance(id)?;
+            ids.push(id.to_owned());
+            if ids.len() > MAX_REGISTERED_FORKS {
+                return Err(VmError::OutputLimit);
+            }
+        }
+        ids.sort();
+        let mut instances = Vec::with_capacity(ids.len());
+        for id in ids {
+            instances.push(self.status(&id).await?.instance);
+        }
+        Ok(instances)
+    }
+
     pub async fn status(&self, id: &str) -> VmResult<VmStatus> {
         if id.starts_with("libvirt-") {
             return self.libvirt_status(id).await;
         }
         let mut instance = self.load_instance(id)?;
         if instance.backend == VmBackend::Hyperv {
-            let name = hyperv_name(id);
-            let script = format!(
-                "$vm = Get-VM -Name {} -ErrorAction SilentlyContinue; if ($vm -and $vm.State -eq 'Running') {{ 'running' }} elseif ($vm) {{ 'stopped' }} else {{ 'missing' }}",
-                quote_ps(&name)
-            );
-            let answer = powershell(&script, Duration::from_secs(15)).await?;
-            instance.state = match answer.trim() {
-                "running" => VmState::Running,
-                "stopped" => VmState::Stopped,
-                _ => VmState::Failed,
-            };
+            instance.state = self.hyperv_fork_state(id, HypervForkAction::Status).await?;
         } else {
             let child_state = {
                 let mut children = self.inner.children.lock().await;
@@ -775,13 +798,29 @@ impl VmManager {
         }
     }
 
-    /// Stop a QEMU guest owned by the current NovaGPT process. A stale
-    /// process ID from an earlier server is never treated as authorization.
+    /// Normal guest shutdown, with no forced power-off fallback.
+    #[cfg(not(unix))]
+    pub async fn graceful_stop(&self, id: &str) -> VmResult<VmStatus> {
+        let _serial = self.inner.commands.lock().await;
+        let instance = self.load_instance(id)?;
+        if instance.backend != VmBackend::Hyperv {
+            return Err(VmError::Unsupported(
+                "Graceful stop requires Hyper-V or QEMU",
+            ));
+        }
+        self.stop_hyperv_fork(instance, HypervForkAction::GracefulStop)
+            .await
+    }
+
+    /// Stop an owned guest. A stale QEMU process ID from an earlier server
+    /// is never treated as authorization.
     pub async fn stop(&self, id: &str) -> VmResult<VmStatus> {
         let _serial = self.inner.commands.lock().await;
         let instance = self.load_instance(id)?;
-        if instance.backend != VmBackend::Qemu {
-            return Err(VmError::Unsupported("QEMU stop only"));
+        if instance.backend == VmBackend::Hyperv {
+            return self
+                .stop_hyperv_fork(instance, HypervForkAction::Stop)
+                .await;
         }
         let owned_child = self.inner.children.lock().await.remove(id);
         if let Some(mut child) = owned_child {
@@ -828,12 +867,12 @@ impl VmManager {
         })
     }
 
-    /// Resume a stopped QEMU fork from its existing owned writable overlay.
+    /// Resume a stopped fork from its existing owned writable disk.
     pub async fn start(&self, id: &str) -> VmResult<VmStatus> {
         let _serial = self.inner.commands.lock().await;
         let instance = self.load_instance(id)?;
-        if instance.backend != VmBackend::Qemu {
-            return Err(VmError::Unsupported("QEMU start only"));
+        if instance.backend == VmBackend::Hyperv {
+            return self.start_hyperv_fork(instance).await;
         }
         if instance.state != VmState::Stopped || self.inner.children.lock().await.contains_key(id) {
             return Err(VmError::Busy);
@@ -862,6 +901,80 @@ impl VmManager {
         Ok(VmStatus {
             action: "start",
             instance: running,
+        })
+    }
+
+    async fn hyperv_fork_state(&self, id: &str, action: HypervForkAction) -> VmResult<VmState> {
+        let disk = self.instance_dir(id).join("disk.vhdx");
+        let meta = disk.symlink_metadata()?;
+        if !meta.is_file() || meta.file_type().is_symlink() || fs::canonicalize(&disk)? != disk {
+            return Err(VmError::NotOwned);
+        }
+        #[cfg(windows)]
+        let disk = windows_hyperv::hyperv_path(&disk)?;
+        #[cfg(not(windows))]
+        let disk = disk.to_str().ok_or(VmError::InvalidData)?.to_owned();
+        let script = hyperv_fork_script(id, &disk, action);
+        let limit = if action == HypervForkAction::Status {
+            15
+        } else {
+            90
+        };
+        let answer = powershell(&script, Duration::from_secs(limit)).await?;
+        Ok(hyperv_state(&answer))
+    }
+
+    async fn stop_hyperv_fork(
+        &self,
+        instance: VmInstance,
+        action: HypervForkAction,
+    ) -> VmResult<VmStatus> {
+        if self.hyperv_fork_state(&instance.id, action).await? != VmState::Stopped {
+            return Err(VmError::CommandFailed);
+        }
+        let stopped = VmInstance {
+            state: VmState::Stopped,
+            qemu_pid: None,
+            qemu_start_ticks: None,
+            ..instance
+        };
+        save_instance(&self.instance_dir(&stopped.id), &stopped)?;
+        Ok(VmStatus {
+            action: "stop",
+            instance: stopped,
+        })
+    }
+
+    async fn start_hyperv_fork(&self, mut instance: VmInstance) -> VmResult<VmStatus> {
+        if self
+            .hyperv_fork_state(&instance.id, HypervForkAction::Status)
+            .await?
+            != VmState::Stopped
+        {
+            return Err(VmError::Busy);
+        }
+        let dir = self.instance_dir(&instance.id);
+        // Reconcile shutdown inside the guest before admission.
+        instance.state = VmState::Stopped;
+        save_instance(&dir, &instance)?;
+        self.check_capacity(instance.cpus, instance.memory_mb, false)?;
+        instance.state = VmState::Starting;
+        save_instance(&dir, &instance)?;
+        let result = self
+            .hyperv_fork_state(&instance.id, HypervForkAction::Start)
+            .await;
+        match result {
+            Ok(VmState::Running) => instance.state = VmState::Running,
+            other => {
+                instance.state = VmState::Failed;
+                save_instance(&dir, &instance)?;
+                return Err(other.err().unwrap_or(VmError::CommandFailed));
+            }
+        }
+        save_instance(&dir, &instance)?;
+        Ok(VmStatus {
+            action: "start",
+            instance,
         })
     }
 
@@ -971,6 +1084,7 @@ impl VmManager {
         };
         if stopped.backend == VmBackend::Qemu {
             self.cleanup_network_listener(id)?;
+            self.remove_uefi_checkpoint_store(id)?;
         }
         // Delete only the exact managed instance files, never an arbitrary
         // directory tree or a disk/image supplied by the caller.
@@ -1229,14 +1343,33 @@ impl VmManager {
 
     fn load_instance(&self, id: &str) -> VmResult<VmInstance> {
         validate_id(id)?;
-        let file = self.instance_dir(id).join("instance.json");
-        if file
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
+        let parent = self.root().join("instances");
+        if fs::canonicalize(&parent)? != parent {
+            return Err(VmError::NotOwned);
+        }
+        let dir = self.instance_dir(id);
+        let meta = dir.symlink_metadata().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                VmError::NotFound
+            } else {
+                error.into()
+            }
+        })?;
+        if !meta.is_dir() || meta.file_type().is_symlink() || fs::canonicalize(&dir)? != dir {
+            return Err(VmError::NotOwned);
+        }
+        let file = dir.join("instance.json");
+        let meta = file.symlink_metadata().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                VmError::NotFound
+            } else {
+                error.into()
+            }
+        })?;
+        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 16_384 {
             return Err(VmError::InvalidData);
         }
-        let data = fs::read(file).map_err(|_| VmError::NotFound)?;
+        let data = fs::read(file)?;
         if data.len() > 16_384 {
             return Err(VmError::InvalidData);
         }
@@ -1245,6 +1378,8 @@ impl VmManager {
         if instance.id != id || instance.backend != self.inner.backend {
             return Err(VmError::NotOwned);
         }
+        validate_image_name(&instance.image)?;
+        resources(instance.cpus, instance.memory_mb)?;
         Ok(instance)
     }
     fn remove_owned_instance(&self, id: &str, backend: VmBackend) -> VmResult<()> {
@@ -1664,6 +1799,54 @@ fn hyperv_name(id: &str) -> String {
     format!("NovaGPT-{id}")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HypervForkAction {
+    Status,
+    Start,
+    Stop,
+    #[cfg(any(not(unix), test))]
+    GracefulStop,
+}
+
+fn hyperv_fork_script(id: &str, disk: &str, action: HypervForkAction) -> String {
+    let name = quote_ps(&hyperv_name(id));
+    let disk = quote_ps(disk);
+    let command = match action {
+        HypervForkAction::Status => "",
+        HypervForkAction::Start => {
+            "if ($vm.State -ne 'Off') { throw 'VM is not off' }; Start-VM -VM $vm -ErrorAction Stop | Out-Null;"
+        }
+        HypervForkAction::Stop => {
+            "if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force -ErrorAction Stop | Out-Null };"
+        }
+        #[cfg(any(not(unix), test))]
+        HypervForkAction::GracefulStop => {
+            "if ($vm.State -ne 'Running' -and $vm.State -ne 'Off') { throw 'VM is not running' }; if ($vm.State -eq 'Running') { Stop-VM -VM $vm -Confirm:$false -ErrorAction Stop | Out-Null };"
+        }
+    };
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $candidates = @(Get-VM -Name {name} -ErrorAction Stop); \
+         if ($candidates.Count -ne 1 -or $candidates[0].Name -ine {name}) {{ throw 'VM identity is ambiguous' }}; \
+         $vm = $candidates[0]; \
+         $attached = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop); \
+         if ($attached.Count -ne 1 -or [IO.Path]::GetFullPath($attached[0].Path) -ine [IO.Path]::GetFullPath({disk})) {{ \
+           throw 'The VM no longer uses its NovaGPT-owned disk' \
+         }}; \
+         {command} \
+         (Get-VM -Id $vm.Id -ErrorAction Stop).State.ToString()"
+    )
+}
+
+fn hyperv_state(answer: &str) -> VmState {
+    match answer.trim() {
+        "Running" => VmState::Running,
+        "Off" => VmState::Stopped,
+        "Starting" => VmState::Starting,
+        _ => VmState::Failed,
+    }
+}
+
 async fn start_hyperv(
     id: &str,
     source: &Path,
@@ -1790,6 +1973,89 @@ async fn run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn hyperv_fork_actions_require_owned_disk_and_distinguish_shutdown() {
+        let disk = r"C:\owned\disk.vhdx";
+        for action in [
+            HypervForkAction::Status,
+            HypervForkAction::Start,
+            HypervForkAction::Stop,
+            HypervForkAction::GracefulStop,
+        ] {
+            let script = hyperv_fork_script("vm-0123456789abcdef", disk, action);
+            assert!(script.contains("$candidates.Count -ne 1"));
+            assert!(script.contains("Get-VMHardDiskDrive -VM $vm"));
+            assert!(script.contains("$attached.Count -ne 1"));
+            assert!(script.contains(disk));
+            assert!(script.contains("Get-VM -Id $vm.Id"));
+            if action == HypervForkAction::GracefulStop {
+                assert!(script.contains("Stop-VM -VM $vm -Confirm:$false"));
+                assert!(!script.contains("-Force"));
+                assert!(!script.contains("-TurnOff"));
+            }
+            if action == HypervForkAction::Stop {
+                assert!(script.contains("-TurnOff -Force"));
+            }
+        }
+        assert_eq!(hyperv_state("Running\r\n"), VmState::Running);
+        assert_eq!(hyperv_state("Off"), VmState::Stopped);
+        assert_eq!(hyperv_state("Starting"), VmState::Starting);
+        assert_eq!(hyperv_state("Paused"), VmState::Failed);
+        assert_eq!(hyperv_state("Saved"), VmState::Failed);
+        assert_eq!(hyperv_state("unexpected"), VmState::Failed);
+    }
+
+    #[tokio::test]
+    async fn owned_inventory_empty_and_malformed_registry_fail_closed() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = VmManager::new(temp.path()).unwrap();
+        assert!(manager.instances().await.unwrap().is_empty());
+        fs::create_dir(manager.instance_dir("foreign")).unwrap();
+        assert!(matches!(
+            manager.instances().await,
+            Err(VmError::InvalidName)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn owned_inventory_sorted_and_rejects_redirected_instance() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = VmManager::new(temp.path()).unwrap();
+        for n in [2, 1] {
+            let id = format!("vm-{n:016x}");
+            let dir = manager.instance_dir(&id);
+            fs::create_dir(&dir).unwrap();
+            write_json_new(
+                &dir.join("instance.json"),
+                &VmInstance {
+                    id,
+                    image: "approved".into(),
+                    backend: manager.backend(),
+                    state: VmState::Stopped,
+                    cpus: 1,
+                    memory_mb: 512,
+                    installer_iso: None,
+                    qemu_pid: None,
+                    qemu_start_ticks: None,
+                },
+            )
+            .unwrap();
+        }
+        let instances = manager.instances().await.unwrap();
+        assert_eq!(instances.len(), 2);
+        assert_eq!(instances[0].id, "vm-0000000000000001");
+        assert_eq!(instances[1].id, "vm-0000000000000002");
+        assert!(instances.iter().all(|vm| vm.state == VmState::Stopped));
+        let redirected = manager.instance_dir("vm-0000000000000003");
+        std::os::unix::fs::symlink(manager.instance_dir(&instances[0].id), &redirected).unwrap();
+        assert!(matches!(manager.instances().await, Err(VmError::NotOwned)));
+        assert!(matches!(
+            manager.status("vm-0000000000000003").await,
+            Err(VmError::NotOwned)
+        ));
+    }
+
     #[test]
     fn ids_and_resources_are_strict() {
         assert!(validate_id("vm-0123456789abcdef").is_ok());

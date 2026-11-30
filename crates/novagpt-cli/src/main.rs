@@ -6,6 +6,7 @@ mod driver;
 mod i18n;
 mod logging;
 mod ngrok_install;
+mod provisioning_cli;
 mod sessions;
 mod settings;
 mod token;
@@ -177,6 +178,49 @@ enum Command {
         cpus: u8,
         #[arg(long, default_value_t = 4096)]
         memory_mb: u32,
+        /// Use Linux UEFI firmware for a compatible cloud or installed image.
+        #[arg(long)]
+        uefi: bool,
+    },
+    /// Generate validated installer answer files into a new private local directory.
+    VmRenderProfile {
+        #[arg(long, value_enum)]
+        os: provisioning_cli::InstallerOs,
+        #[arg(long, default_value = "nova")]
+        username: String,
+        #[arg(long, default_value = "novagpt-guest")]
+        hostname: String,
+        #[arg(long, value_enum)]
+        erase_guest_disk: Option<provisioning_cli::Disk>,
+        #[arg(long)]
+        password_hash_file: Option<PathBuf>,
+        #[arg(long)]
+        ssh_public_key: Option<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Prepare a unique NoCloud seed ISO for a trusted preinstalled cloud image.
+    VmCloudSeed {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "nova")]
+        username: String,
+        #[arg(long, default_value = "novagpt-cloud")]
+        hostname: String,
+        #[arg(long)]
+        ssh_public_key: PathBuf,
+    },
+    /// Remaster a trusted Ubuntu Server 24.04+ installer ISO on Linux.
+    #[cfg(target_os = "linux")]
+    VmPrepareUbuntu {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        iso: PathBuf,
+        #[arg(long, default_value = "nova")]
+        username: String,
+        #[arg(long)]
+        password_hash_file: PathBuf,
     },
     /// Copy a human-approved local ISO into NovaGPT's isolated boot media registry.
     VmImportIso {
@@ -261,6 +305,8 @@ enum Command {
         #[arg(long)]
         image: Option<String>,
     },
+    /// List owned disposable VM forks and their current state.
+    VmList,
     /// Read the status of an owned disposable fork.
     VmForkStatus {
         #[arg(long)]
@@ -688,7 +734,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "workspace_id": current.workspace_id,
                     "root": current.root,
                     "allowed_extra_roots": local.allowed_roots.len(),
-                    "vm_configured": (local.vm_enabled && local.vm_home.is_some()) || cli.vm_home.is_some(),
+                    "vm_configured": local.vm_enabled || cli.vm_home.is_some(),
                     "browser_configured": local.browser_enabled ||
                         (cli.chatgpt_chrome.is_some() && cli.chatgpt_profile.is_some()),
                     "http_listen_address": "127.0.0.1",
@@ -743,6 +789,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
     }
+    if let Some(Command::VmRenderProfile {
+        os,
+        username,
+        hostname,
+        erase_guest_disk,
+        password_hash_file,
+        ssh_public_key,
+        output,
+    }) = &cli.command
+    {
+        return provisioning_cli::render(provisioning_cli::Request {
+            os: *os,
+            username,
+            hostname,
+            disk: *erase_guest_disk,
+            password_hash_file: password_hash_file.as_deref(),
+            ssh_public_key: ssh_public_key.as_deref(),
+            output,
+        });
+    }
     if let Some(Command::VmSetHome { path }) = &cli.command {
         if !path.is_absolute()
             || path
@@ -765,6 +831,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if cli.setup || cli.command.is_none() {
+        let mut local = local;
+        if let Some(path) = cli.vm_home {
+            local.vm_home = Some(path);
+            local.vm_enabled = true;
+            local.validate()?;
+        }
         let mut profiles = Vec::new();
         if let Some(folder) = cli.novagpt_source.as_deref() {
             let imported = settings::discover_novagpt_workspace(folder)?;
@@ -790,9 +862,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut approved_roots = local.allowed_roots.clone();
     approved_roots.extend(cli.allow_root);
     let workspaces = WorkspaceRegistry::new(&root, &approved_roots)?;
+    // Explicit local VM commands opt in to VM access without enabling the MCP capability.
+    let local_vm_command = matches!(
+        &cli.command,
+        Some(
+            Command::VmImport { .. }
+                | Command::VmImportIso { .. }
+                | Command::VmInitBase { .. }
+                | Command::VmPromoteIso { .. }
+                | Command::VmFork { .. }
+                | Command::VmForkStart { .. }
+                | Command::VmForkStop { .. }
+                | Command::VmForkEjectIso { .. }
+                | Command::VmForkSnapshot { .. }
+                | Command::VmForkStatus { .. }
+                | Command::VmForkDestroy { .. }
+                | Command::VmList
+                | Command::VmCloudSeed { .. }
+                | Command::VmInstallWindows { .. }
+                | Command::VmEnableWindowsNetwork { .. }
+                | Command::VmSnapshotWindows { .. }
+                | Command::VmExecWindows { .. }
+        )
+    );
+    #[cfg(windows)]
+    let local_vm_command = local_vm_command
+        || matches!(
+            &cli.command,
+            Some(
+                Command::VmInstallIso { .. }
+                    | Command::VmIsoStatus { .. }
+                    | Command::VmIsoBoot { .. }
+                    | Command::VmIsoSnapshot { .. }
+                    | Command::VmGuestExec { .. }
+            )
+        );
+    #[cfg(target_os = "linux")]
+    let local_vm_command =
+        local_vm_command || matches!(&cli.command, Some(Command::VmPrepareUbuntu { .. }));
     let vm_home = match cli.vm_home {
         Some(dir) => Some(dir),
-        None if local.vm_enabled => Some(local.vm_directory()?),
+        None if local.vm_enabled || local_vm_command => Some(local.vm_directory()?),
         None => None,
     };
     #[cfg(windows)]
@@ -1038,6 +1148,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 novagpt_mcp::run_http_with(workspaces, address, token, extras).await?;
             }
         }
+        Some(Command::VmCloudSeed {
+            name,
+            username,
+            hostname,
+            ssh_public_key,
+        }) => {
+            let vm = extras.vm.ok_or("VM manager unavailable")?;
+            let identity = novagpt_vm::provisioning::Identity::new(&username, &hostname)?;
+            let key = provisioning_cli::key(&ssh_public_key)?;
+            let iso = vm.create_cloud_seed(&name, identity, key).await?;
+            println!("{}", serde_json::to_string_pretty(&iso)?);
+        }
+        #[cfg(target_os = "linux")]
+        Some(Command::VmPrepareUbuntu {
+            name,
+            iso,
+            username,
+            password_hash_file,
+        }) => {
+            let vm = extras.vm.ok_or("VM manager unavailable")?;
+            let hash = provisioning_cli::hash(&password_hash_file)?;
+            let approved = vm.prepare_ubuntu_iso(&name, &iso, &username, &hash).await?;
+            println!("{}", serde_json::to_string_pretty(&approved)?);
+        }
         Some(Command::VmImportIso { name, source }) => {
             let vm = extras
                 .vm
@@ -1149,16 +1283,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let vm = extras
                 .vm
                 .ok_or("--vm-home or local VM configuration required")?;
-            #[cfg(unix)]
             let result = if force {
                 vm.stop(&id).await?
             } else {
                 vm.graceful_stop(&id).await?
-            };
-            #[cfg(not(unix))]
-            let result = {
-                let _ = force;
-                vm.stop(&id).await?
             };
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
@@ -1206,6 +1334,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
+        Some(Command::VmList) => {
+            let vm = extras.vm.ok_or("VM manager unavailable")?;
+            println!("{}", serde_json::to_string_pretty(&vm.instances().await?)?);
+        }
         Some(Command::VmForkStatus { id }) => {
             let vm = extras
                 .vm
@@ -1251,11 +1383,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             source,
             cpus,
             memory_mb,
+            uefi,
         }) => {
             let vm = extras
                 .vm
                 .ok_or("--vm-home or local VM configuration required")?;
-            let image = vm.import_image(&name, &source, cpus, memory_mb)?;
+            let profile = if uefi {
+                novagpt_vm::VmBootProfile::LinuxUefi
+            } else {
+                novagpt_vm::VmBootProfile::Legacy
+            };
+            let image = vm.import_image_with_profile(&name, &source, cpus, memory_mb, profile)?;
             println!(
                 "Imported approved {} VM image {} ({} bytes)",
                 match image.backend {
@@ -1439,6 +1577,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some(
             Command::VmSetHome { .. }
+            | Command::VmRenderProfile { .. }
             | Command::Doctor { .. }
             | Command::Inspect { .. }
             | Command::Review { .. }

@@ -129,6 +129,7 @@ pub(super) enum Effect {
     InstallNgrok,
     Diagnose(LocalSettings),
     Inventory(LocalSettings),
+    VmTab(LocalSettings, super::vm_tab::Action),
     AddRoot(PathBuf),
     ValidateChrome(PathBuf),
     Save(LocalSettings, bool),
@@ -163,6 +164,7 @@ pub(super) enum OperationEvent {
     RootAdded(Result<PathBuf, String>),
     ChromeChecked(bool),
     VmInventory(Result<usize, String>),
+    VmTabLoaded(Result<super::vm_tab::Inventory, String>),
     TokenReady(Result<String, String>),
     TokenPresent(String),
     ConnectorUrlReady(Result<String, String>),
@@ -199,6 +201,7 @@ pub(super) struct App {
     pub root_selection: usize,
     pub server: ServerState,
     pub vm_images: Option<usize>,
+    pub vm_tab: super::vm_tab::VmTab,
     pub running_config: Option<LocalSettings>,
     pub modal: Option<Modal>,
     pub input: String,
@@ -255,6 +258,7 @@ impl App {
             root_selection: 0,
             server: ServerState::Stopped,
             vm_images: None,
+            vm_tab: super::vm_tab::VmTab::default(),
             running_config: None,
             modal: None,
             input: String::new(),
@@ -466,6 +470,7 @@ impl App {
                     Err(message) => self.log(Level::Error, message),
                 }
             }
+            OperationEvent::VmTabLoaded(result) => self.vm_tab.complete(result),
             OperationEvent::VmInventory(result) => {
                 self.busy = false;
                 match result {
@@ -613,6 +618,7 @@ impl App {
                 match outcome {
                     Ok(text) => {
                         self.persisted = settings;
+                        self.vm_tab = super::vm_tab::VmTab::default();
                         let level = if text.contains("WARNING") {
                             Level::Warn
                         } else {
@@ -674,6 +680,10 @@ impl App {
 
     fn activate_command(&mut self, index: usize) -> Option<Effect> {
         self.command = index;
+        if self.vm_tab.busy && matches!(index, 0 | 3 | 7) {
+            self.log_localized(Level::Warn, i18n::Messages::operation_in_progress);
+            return None;
+        }
         if self.server == ServerState::Stopping && matches!(index, 0 | 1 | 7 | 8 | 9 | 10) {
             self.log_localized(Level::Warn, i18n::Messages::operation_in_progress);
             return None;
@@ -733,13 +743,7 @@ impl App {
                     Some(Effect::Inventory(self.persisted.clone()))
                 }
             }
-            4 => {
-                self.notice(
-                    i18n::Messages::vm_operations(self.language()),
-                    i18n::Messages::notice_vm_body(self.language()),
-                );
-                None
-            }
+            4 => self.navigate_tab(4),
             5 => {
                 self.notice(
                     i18n::Messages::mcp_subagents(self.language()),
@@ -831,8 +835,11 @@ impl App {
         }
     }
     fn navigate_tab(&mut self, next: usize) -> Option<Effect> {
-        self.tab = next % 4;
-        if self.tab == 3 {
+        self.tab = next % 5;
+        if self.tab == 4 && !self.busy {
+            self.vm_tab
+                .request(&self.persisted, self.server, super::vm_tab::Action::Refresh)
+        } else if self.tab == 3 {
             self.usage_loading = true;
             Some(Effect::LoadUsage)
         } else {
@@ -1102,7 +1109,7 @@ impl App {
                 Some(Effect::Stop)
             }
             Confirm::Save => {
-                if self.busy {
+                if self.busy || self.vm_tab.busy {
                     self.log_localized(Level::Warn, i18n::Messages::operation_in_progress);
                     None
                 } else {
@@ -1154,7 +1161,13 @@ impl App {
             return None;
         }
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if self.vm_tab.busy {
+                return None;
+            }
             return Some(Effect::Quit);
+        }
+        if self.tab == 4 && self.vm_tab.editing() && self.modal.is_none() {
+            return self.vm_tab.key(key.code, &self.persisted, self.server);
         }
         if let Some(modal) = self.modal.clone() {
             match modal {
@@ -1262,7 +1275,7 @@ impl App {
                 }
             }
             KeyCode::Tab | KeyCode::Right => return self.navigate_tab(self.tab + 1),
-            KeyCode::BackTab | KeyCode::Left => return self.navigate_tab(self.tab + 3),
+            KeyCode::BackTab | KeyCode::Left => return self.navigate_tab(self.tab + 4),
             KeyCode::Char('r') if self.tab == 3 && !self.usage_loading => {
                 self.usage_loading = true;
                 return Some(Effect::LoadUsage);
@@ -1280,6 +1293,9 @@ impl App {
                 self.confirm(Confirm::ExportAudit);
             }
             KeyCode::Char('q') => {
+                if self.vm_tab.busy {
+                    return None;
+                }
                 if self.dirty() {
                     self.confirm(Confirm::Quit);
                 } else {
@@ -1301,6 +1317,9 @@ impl App {
             }
             KeyCode::Char('b') if self.setup && self.tab == 2 => {
                 self.step = self.step.saturating_sub(1)
+            }
+            _ if self.tab == 4 && !self.busy => {
+                return self.vm_tab.key(key.code, &self.persisted, self.server);
             }
             KeyCode::Up => match self.tab {
                 0 => self.select_command(-1),

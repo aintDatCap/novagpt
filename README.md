@@ -12,7 +12,7 @@ You run NovaGPT on your own machine. ChatGPT connects to it through a protected 
 - **Work with Git:** inspect status and diffs, manage selected Git operations and review changes.
 - **Run commands:** execute development commands in your computer's normal shell.
 - **Connect multiple conversations:** different ChatGPT conversations can access the same project without copying it.
-- **Optional tools:** use a dedicated Chrome browser through NovaGPT-managed ChromeDriver, subagents or virtual machines when configured.
+- **Optional tools:** use a dedicated Chrome browser through NovaGPT-managed ChromeDriver, subagents or virtual machines when configured. The VMs page manages approved disposable forks; Linux and Windows have an overridable per-user VM store. See [VM provisioning and limitations](docs/VM_AND_SUBAGENTS.md).
 - **Subagent conversation history:** reopen earlier conversations in the dedicated browser. New subagent chats automatically go into the **NovaGPT - subagents** ChatGPT project (created through your visible browser if needed); an optional project URL can override it.
 
 > **Security:** NovaGPT's shell runs with your user account's permissions; it is not sandboxed. Give access only to ChatGPT connections you trust. Keep your connector URL and token secret.

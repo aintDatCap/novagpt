@@ -1,14 +1,19 @@
-//! Build a separate, bootable Ubuntu Server autoinstall ISO in WSL.
+//! Build a separate, bootable Ubuntu Server autoinstall ISO using native Linux tools or WSL.
 //! Only a trusted ISO explicitly supplied by the local CLI is accepted.
 use crate::{VmError, VmResult};
-use std::{fs, io::Write, path::Path, process::Stdio};
+#[cfg(windows)]
+use std::io::Write;
+use std::{fs, path::Path, process::Stdio};
 use tokio::{
     io::AsyncWriteExt,
     process::Command,
     time::{Duration, timeout},
 };
 
+#[cfg(windows)]
 const PREFLIGHT: &str = "import shutil,sys; sys.exit(0 if all(shutil.which(x) for x in ('xorriso','openssl','wslpath')) else 1)";
+#[cfg(target_os = "linux")]
+const NATIVE_PREFLIGHT: &str = "import shutil,sys; sys.exit(0 if shutil.which('xorriso') else 1)";
 
 // All subprocesses use argv, not a shell. The console password arrives via
 // stdin and only its salted SHA-512 crypt hash is written to the remastered ISO.
@@ -45,10 +50,14 @@ def patch_grub(config):
     return patched
 
 def main():
-    source, dest = map(wslpath, sys.argv[1:3])
+    native_hash = sys.argv[4:] == ['--native-hash']
+    # Native remastered media contains a sensitive password hash.
+    if native_hash:
+        os.umask(0o077)
+    source, dest = sys.argv[1:3] if native_hash else map(wslpath, sys.argv[1:3])
     username = sys.argv[3]
     password = sys.stdin.buffer.readline().rstrip(b'\r\n')
-    if not password or os.path.exists(dest) or not bootable(source):
+    if not password or os.path.lexists(dest) or not bootable(source):
         raise ValueError('invalid source or destination')
     with tempfile.TemporaryDirectory(prefix='novagpt-iso-') as tmp:
         tmp = pathlib.Path(tmp)
@@ -65,8 +74,8 @@ def main():
         extract(source, '/md5sum.txt', tmp/'md5-original')
         grub = patch_grub((tmp/'grub-original').read_text())
         (tmp/'grub.cfg').write_text(grub)
-        hashed = run('openssl', 'passwd', '-6', '-stdin', data=password+b'\n').decode().strip()
-        if not hashed.startswith('$6$') or '\n' in hashed:
+        hashed = password.decode('ascii') if native_hash else run('openssl', 'passwd', '-6', '-stdin', data=password+b'\n').decode().strip()
+        if not re.fullmatch(r'\$6\$[A-Za-z0-9./]{1,16}\$[A-Za-z0-9./]{86}', hashed):
             raise ValueError('password hashing failed')
         # JSON strings are valid YAML scalars; never interpolate unquoted secrets.
         answer = (
@@ -146,6 +155,7 @@ fn valid_username(name: &str) -> bool {
         && name != "root"
 }
 
+#[cfg(windows)]
 fn console_password() -> String {
     format!(
         "{}{}",
@@ -182,6 +192,7 @@ async fn private_command(
     Ok(output.stdout)
 }
 
+#[cfg(windows)]
 pub(super) async fn preflight(username: &str) -> VmResult<()> {
     if !valid_username(username) {
         return Err(VmError::InvalidData);
@@ -191,6 +202,7 @@ pub(super) async fn preflight(username: &str) -> VmResult<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 pub(super) async fn prepare(
     source: &Path,
     home: &Path,
@@ -237,6 +249,65 @@ pub(super) async fn prepare(
     Ok(destination)
 }
 
+/// Native Linux preflight. Does not invoke WSL or require a plaintext password.
+#[cfg(target_os = "linux")]
+pub(crate) async fn preflight_native(username: &str) -> VmResult<()> {
+    if !valid_username(username) {
+        return Err(VmError::InvalidData);
+    }
+    private_command(
+        "python3",
+        &["-c", NATIVE_PREFLIGHT],
+        b"",
+        Duration::from_secs(30),
+    )
+    .await
+    .map_err(|_| {
+        VmError::Unsupported("Ubuntu unattended install requires native python3 and xorriso")
+    })?;
+    Ok(())
+}
+
+/// Remaster trusted Ubuntu media without WSL. The caller must pass a private,
+/// owned installer directory and a previously validated console password hash.
+/// This does not start a VM, store a plaintext password, or verify guest installation.
+#[cfg(target_os = "linux")]
+pub(crate) async fn prepare_native(
+    source: &Path,
+    home: &Path,
+    username: &str,
+    password: &crate::provisioning::PasswordHash,
+) -> VmResult<std::path::PathBuf> {
+    preflight_native(username).await?;
+    let source = fs::canonicalize(source)?;
+    let home = fs::canonicalize(home)?;
+    if !source.is_file() || !home.is_dir() {
+        return Err(VmError::InvalidData);
+    }
+    let destination = home.join("ubuntu-autoinstall.iso");
+    if fs::symlink_metadata(&destination).is_ok() {
+        return Err(VmError::InvalidData);
+    }
+    let source_arg = source.to_str().ok_or(VmError::InvalidData)?;
+    let dest_arg = destination.to_str().ok_or(VmError::InvalidData)?;
+    let input = format!("{}\n", password.as_str());
+    private_command(
+        "python3",
+        &["-c", REMASTER, source_arg, dest_arg, username, "--native-hash"],
+        input.as_bytes(),
+        Duration::from_secs(1800),
+    )
+    .await
+    .map_err(|error| match error {
+        VmError::Timeout => VmError::Timeout,
+        _ => VmError::Unsupported("Native Ubuntu ISO remaster failed; expected trusted Ubuntu Server 24.04+ amd64 media with GRUB, UEFI and checksums"),
+    })?;
+    if !destination.is_file() || fs::metadata(&destination)?.len() == 0 {
+        return Err(VmError::InvalidData);
+    }
+    Ok(destination)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +320,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn password_is_high_entropy_and_command_safe() {
         let a = console_password();
@@ -259,6 +331,7 @@ mod tests {
     }
 
     // Opt-in: only exercises pure GRUB transformations, never creates a VM.
+    #[cfg(windows)]
     #[tokio::test]
     #[ignore = "requires WSL Python"]
     async fn grub_kernel_patch() {
@@ -271,7 +344,22 @@ mod tests {
         .await
         .unwrap();
     }
+    // Native pure transformation smoke test; no media or VM resources touched.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn native_grub_kernel_patch() {
+        private_command(
+            "python3",
+            &["-c", REMASTER, "--self-test"],
+            b"",
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    }
+
     // Real media smoke test; creates only a temporary ISO and encrypted credential.
+    #[cfg(windows)]
     #[tokio::test]
     #[ignore = "requires WSL tools, explicit trusted source ISO and temporary storage"]
     async fn remaster_real_ubuntu_iso() {

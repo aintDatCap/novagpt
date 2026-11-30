@@ -370,6 +370,7 @@ impl GitArgs {
 #[serde(rename_all = "lowercase")]
 enum VmAction {
     Images,
+    List,
     Create,
     Status,
     Start,
@@ -401,14 +402,7 @@ struct VmArgs {
     /// Enable virtio QEMU Guest Agent channel (guest package installed separately).
     #[serde(default)]
     guest_agent: Option<bool>,
-    /// Destructive SIGKILL fallback on Unix QEMU. false requests ACPI poweroff and fails on timeout.
-    #[cfg_attr(
-        not(unix),
-        expect(
-            dead_code,
-            reason = "Stable MCP schema; force is only interpreted by the Unix QEMU backend"
-        )
-    )]
+    /// Explicit forced power-off. False requests guest shutdown and fails on timeout.
     #[serde(default)]
     force: Option<bool>,
 }
@@ -1628,77 +1622,78 @@ impl NovaMcp {
     }
 
     #[tool(
-        description = "Manage owned disposable VM forks: images/create/status/start/stop/eject_iso/destroy. Images also lists explicitly registered persistent libvirt guests; use their libvirt- UUID IDs with status only. Stop is graceful by default; force=true explicitly kills the disposable guest. Create accepts an optional human-approved installer_iso name, networks=[nat,none,listen:SEGMENT,connect:SEGMENT], up to four NICs; optional private display and guest_agent. Linux QEMU networking never modifies host interfaces. --vm-home required."
+        description = "Manage owned disposable VM forks: images/list/create/status/start/stop/eject_iso/destroy. List returns the registered disposable instances and their live state. Images also lists explicitly registered persistent libvirt guests; use their libvirt- UUID IDs with status only. Stop is graceful by default; force=true explicitly kills the disposable guest. Create accepts an optional human-approved installer_iso name, networks=[nat,none,listen:SEGMENT,connect:SEGMENT], up to four NICs; optional private display and guest_agent. Linux QEMU networking never modifies host interfaces. VM support must be enabled in settings or by --vm-home."
     )]
     async fn vm(&self, Parameters(args): Parameters<VmArgs>) -> CallToolResult {
-        let response = async {
-            let Some(vm) = self.extras.vm.clone() else {
-                return external_reply::<(), _>(Err(novagpt_vm::VmError::Disabled));
-            };
-            let linux_options = match vm_linux_options(&args) {
-                Ok(value) => value,
-                Err(error) => return tool_reply::<()>(Err(error)),
-            };
-            match args.action {
-                VmAction::Images => external_reply(vm.images()),
-                VmAction::Create => match args.image {
-                    Some(image) => external_reply(
-                        vm.create(VmCreate {
-                            image,
-                            cpus: args.cpus,
-                            memory_mb: args.memory_mb,
-                            linux_options,
-                            installer_iso: args.installer_iso,
-                        })
-                        .await,
-                    ),
-                    None => tool_reply::<()>(Err(NovaError::InvalidInput(
-                        "image is required for create".into(),
-                    ))),
-                },
-                VmAction::Status => match args.id {
-                    Some(id) => external_reply(vm.status(&id).await),
-                    None => tool_reply::<()>(Err(NovaError::InvalidInput(
-                        "id is required for status".into(),
-                    ))),
-                },
-                VmAction::Start => match args.id {
-                    Some(id) => external_reply(vm.start(&id).await),
-                    None => tool_reply::<()>(Err(NovaError::InvalidInput(
-                        "id is required for start".into(),
-                    ))),
-                },
-                VmAction::Stop => match args.id {
-                    Some(id) => {
-                        #[cfg(unix)]
-                        let result = if args.force.unwrap_or(false) {
-                            vm.stop(&id).await
-                        } else {
-                            vm.graceful_stop(&id).await
-                        };
-                        #[cfg(not(unix))]
-                        let result = vm.stop(&id).await;
-                        external_reply(result)
-                    }
-                    None => tool_reply::<()>(Err(NovaError::InvalidInput(
-                        "id is required for stop".into(),
-                    ))),
-                },
-                VmAction::EjectIso => match args.id {
-                    Some(id) => external_reply(vm.eject_iso(&id).await),
-                    None => tool_reply::<()>(Err(NovaError::InvalidInput(
-                        "id is required for eject_iso".into(),
-                    ))),
-                },
-                VmAction::Destroy => match args.id {
-                    Some(id) => external_reply(vm.destroy(&id).await),
-                    None => tool_reply::<()>(Err(NovaError::InvalidInput(
-                        "id is required for destroy".into(),
-                    ))),
-                },
+        let response =
+            async {
+                let Some(vm) = self.extras.vm.clone() else {
+                    return external_reply::<(), _>(Err(novagpt_vm::VmError::Disabled));
+                };
+                let linux_options = match vm_linux_options(&args) {
+                    Ok(value) => value,
+                    Err(error) => return tool_reply::<()>(Err(error)),
+                };
+                match args.action {
+                    VmAction::Images => external_reply(vm.images()),
+                    VmAction::List => external_reply(vm.instances().await.map(
+                        |instances| serde_json::json!({"action":"list","instances":instances}),
+                    )),
+                    VmAction::Create => match args.image {
+                        Some(image) => external_reply(
+                            vm.create(VmCreate {
+                                image,
+                                cpus: args.cpus,
+                                memory_mb: args.memory_mb,
+                                linux_options,
+                                installer_iso: args.installer_iso,
+                            })
+                            .await,
+                        ),
+                        None => tool_reply::<()>(Err(NovaError::InvalidInput(
+                            "image is required for create".into(),
+                        ))),
+                    },
+                    VmAction::Status => match args.id {
+                        Some(id) => external_reply(vm.status(&id).await),
+                        None => tool_reply::<()>(Err(NovaError::InvalidInput(
+                            "id is required for status".into(),
+                        ))),
+                    },
+                    VmAction::Start => match args.id {
+                        Some(id) => external_reply(vm.start(&id).await),
+                        None => tool_reply::<()>(Err(NovaError::InvalidInput(
+                            "id is required for start".into(),
+                        ))),
+                    },
+                    VmAction::Stop => match args.id {
+                        Some(id) => {
+                            let result = if args.force.unwrap_or(false) {
+                                vm.stop(&id).await
+                            } else {
+                                vm.graceful_stop(&id).await
+                            };
+                            external_reply(result)
+                        }
+                        None => tool_reply::<()>(Err(NovaError::InvalidInput(
+                            "id is required for stop".into(),
+                        ))),
+                    },
+                    VmAction::EjectIso => match args.id {
+                        Some(id) => external_reply(vm.eject_iso(&id).await),
+                        None => tool_reply::<()>(Err(NovaError::InvalidInput(
+                            "id is required for eject_iso".into(),
+                        ))),
+                    },
+                    VmAction::Destroy => match args.id {
+                        Some(id) => external_reply(vm.destroy(&id).await),
+                        None => tool_reply::<()>(Err(NovaError::InvalidInput(
+                            "id is required for destroy".into(),
+                        ))),
+                    },
+                }
             }
-        }
-        .await;
+            .await;
         self.observed("vm", response)
     }
 
@@ -1729,7 +1724,7 @@ impl NovaMcp {
     }
 
     #[tool(
-        description = "Offline environment snapshot of an owned stopped QEMU QCOW2 fork: create/list/restore/delete/promote. Promote creates an immutable shared base image for subagent_spawn(vm_image). Snapshot names identify reusable test environments. UEFI/TPM snapshots are rejected until matching device state is supported."
+        description = "Offline environment checkpoint of an owned stopped QEMU fork: create/list/restore/delete; legacy BIOS also supports promote to immutable base. Linux UEFI checkpoints include disk and firmware variables and require detached ISO. Hyper-V fork and TPM checkpoints are unsupported."
     )]
     async fn vm_snapshot(&self, Parameters(args): Parameters<VmSnapshotArgs>) -> CallToolResult {
         let response = match &self.extras.vm {

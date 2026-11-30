@@ -3,6 +3,7 @@ mod launcher;
 mod model;
 mod operations;
 mod render;
+mod vm_tab;
 
 use crate::settings::{ImportProfile, LocalSettings};
 use crossterm::{
@@ -198,7 +199,11 @@ mod tests {
         assert!(matches!(a.key(key(KeyCode::Tab)), Some(Effect::LoadUsage)));
         assert_eq!(a.tab, 3);
         a.key(key(KeyCode::Tab));
+        assert_eq!(a.tab, 4);
+        a.key(key(KeyCode::Tab));
         assert_eq!(a.tab, 0);
+        a.key(key(KeyCode::BackTab));
+        assert_eq!(a.tab, 4);
         assert!(matches!(
             a.key(key(KeyCode::BackTab)),
             Some(Effect::LoadUsage)
@@ -211,6 +216,8 @@ mod tests {
             Some(Effect::LoadUsage)
         ));
         assert_eq!(a.tab, 3);
+        a.key(key(KeyCode::Tab));
+        assert_eq!(a.tab, 4);
         a.key(key(KeyCode::Tab));
         assert_eq!(a.tab, 0);
         let selected = a.key(key(KeyCode::Char('4')));
@@ -1274,6 +1281,75 @@ mod tests {
             Some(Effect::ReopenSession { .. })
         ));
         assert_eq!(a.tab, 0);
+    }
+
+    #[test]
+    fn vm_tab_inventory_and_actions_are_localized_and_single_flight() {
+        use novagpt_vm::{VmBackend, VmBootProfile, VmImage, VmInstance, VmState};
+        use vm_tab::{Action, Inventory};
+        let mut a = app();
+        a.persisted.vm_enabled = true;
+        a.draft.vm_enabled = true;
+        a.tab = 3;
+        assert!(matches!(
+            a.key(key(KeyCode::Tab)),
+            Some(Effect::VmTab(_, Action::Refresh))
+        ));
+        assert_eq!(a.tab, 4);
+        assert!(a.key(key(KeyCode::Char('r'))).is_none());
+        assert!(a.key(key(KeyCode::Char('q'))).is_none());
+        a.on_event(OperationEvent::VmTabLoaded(Ok(Inventory {
+            images: vec![VmImage {
+                name: "ubuntu-base".into(),
+                backend: VmBackend::Qemu,
+                sha256: String::new(),
+                bytes: 0,
+                default_cpus: 2,
+                default_memory_mb: 1024,
+                human_approved: true,
+                boot_profile: VmBootProfile::Legacy,
+            }],
+            instances: vec![VmInstance {
+                id: "vm-fixture".into(),
+                image: "ubuntu-base".into(),
+                backend: VmBackend::Qemu,
+                state: VmState::Stopped,
+                cpus: 2,
+                memory_mb: 1024,
+                installer_iso: None,
+                qemu_pid: None,
+                qemu_start_ticks: None,
+            }],
+            snapshots: None,
+        })));
+        for (width, height) in [(120, 34), (80, 24), (35, 12)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| render::draw(frame, &a)).unwrap();
+            if width == 120 {
+                let screen: String = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect();
+                assert!(screen.contains("Virtual Machines"));
+                assert!(screen.contains("vm-fixture"));
+                assert!(screen.contains("ubuntu-base"));
+            }
+        }
+        assert!(a.key(key(KeyCode::Char('d'))).is_none());
+        assert!(a.vm_tab.editing());
+        assert!(a.key(key(KeyCode::Enter)).is_none());
+        assert!(a.key(key(KeyCode::Esc)).is_none());
+        assert!(!a.vm_tab.editing());
+        a.on_event(OperationEvent::Server(ServerState::Running));
+        assert!(a.key(key(KeyCode::Char('s'))).is_none());
+        a.on_event(OperationEvent::Server(ServerState::Stopped));
+        a.key(key(KeyCode::Down));
+        assert!(
+            matches!(a.key(key(KeyCode::Char('n'))), Some(Effect::VmTab(_, Action::Create(name))) if name == "ubuntu-base")
+        );
     }
 
     #[test]

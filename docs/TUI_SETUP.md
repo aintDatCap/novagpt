@@ -1,6 +1,6 @@
 # NovaGPT terminal interface
 
-NovaGPT's interactive terminal interface (TUI) has four pages: **Overview**, **Activity**, **Settings** and **Usage**. Open it with `novagpt`, or run `novagpt --setup` for guided first-time configuration. Use `--root /absolute/path/to/project` to select a different workspace.
+NovaGPT's interactive terminal interface (TUI) has five pages: **Overview**, **Activity**, **Settings**, **Usage** and **VMs**. Open it with `novagpt`, or run `novagpt --setup` for guided first-time configuration. Use `--root /absolute/path/to/project` to select a different workspace.
 
 ## Navigation
 
@@ -35,6 +35,10 @@ If ngrok is **missing** when starting a tunnel, NovaGPT asks whether to install 
 
 The session index (`chat-sessions.json`) is owner-private and contains only opaque ids, conversation URLs and timestamps — never prompts, replies, cookies or tokens. A damaged or oversized index is ignored instead of being used.
 
+## VMs
+
+Enable VMs in Settings and save. The VMs page lists registered disposable instances and approved base images. Use `r` to refresh, `s` to start, `p` for graceful shutdown, `f` for forced shutdown, `t` to restart, `d` to delete, `l` to list snapshots, `c` to create a snapshot, `a` to restore one, and `n` to create a fork of the selected approved base. Destructive operations require confirmation. Snapshot support depends on the backend and firmware. Stop MCP before modifying VMs from this page; read-only inventory remains available while MCP owns the manager. Import images and prepare installation media using the local CLI.
+
 ## Settings
 
 Settings are shared across the current operating-system user, regardless of the selected workspace. The configuration is stored under the user's private NovaGPT state directory, not inside the project. On the first interactive launch, NovaGPT automatically creates the shared HTTP token in private user state if it does not already exist; subsequent launches reuse it. No token value appears in Activity or the terminal, and this does not start MCP or ngrok during setup.
@@ -44,7 +48,7 @@ Settings are shared across the current operating-system user, regardless of the 
 - **Start MCP automatically when NovaGPT opens:** Off by default. When enabled, normal TUI startup launches the server with the saved connection preferences. Guided `--setup` never auto-starts MCP.
 - **Automatic ngrok:** When enabled, starting MCP normally also starts an owned ngrok tunnel.
 - **ngrok hostname:** Optional hostname already assigned to your ngrok account; only the hostname is accepted, without a scheme or path.
-- **Browser and virtual machines:** Disabled by default; enable only when needed.
+- **Browser and virtual machines:** Disabled by default; enable only when needed. The default VM store is `$XDG_STATE_HOME/NovaGPT/vm-store` (or `~/.local/state/NovaGPT/vm-store`) on Linux and `%LOCALAPPDATA%\\NovaGPT\\vm-store` on Windows. Set a custom absolute path in Settings or use `novagpt vm-set-home --path PATH`; clear the setting to return to the default. `--vm-home PATH` overrides the saved path for a single invocation. Existing stores are never migrated automatically.
 - **ChatGPT subagent project URL:** Optional override, such as `https://chatgpt.com/g/g-p-abc123/project`. Leave it blank for the default: NovaGPT searches for or creates the project **NovaGPT - subagents** in the visible, authenticated Chrome session on the first new subagent chat and reuses it afterward. If project setup cannot be verified, NovaGPT blocks the new worker without sending its prompt; complete any required login or verification manually. Existing chats are not moved, and deleting the project is always a user action in ChatGPT. A supplied URL is never auto-created; the first prompt must remain in that selected project.
 - **Authorized directories:** Add or remove existing directories explicitly.
 - **Import NovaGPT workspace settings:** Preview and import selected connection preferences from another NovaGPT workspace configuration, with confirmation. Secrets and workspace permissions are not imported.

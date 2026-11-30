@@ -220,10 +220,9 @@ fn config_value(app: &App, index: usize) -> String {
         19 => format!(
             "{}{}",
             app.draft
-                .vm_home
-                .as_ref()
+                .vm_directory()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| Messages::not_set(lang).into()),
+                .unwrap_or_else(|_| Messages::not_set(lang).into()),
             dirty_mark(app.draft.vm_home != app.persisted.vm_home)
         ),
         17 => format!(
@@ -1152,6 +1151,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &App) {
         Messages::tab_activity(lang),
         Messages::tab_settings(lang),
         Messages::tab_usage(lang),
+        Messages::tab_vms(lang),
     ])
     .select(app.tab)
     .highlight_style(Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
@@ -1161,6 +1161,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &App) {
         0 => commands(frame, app, slots[2]),
         1 => dashboard(frame, app, slots[2]),
         2 => config(frame, app, slots[2]),
+        4 => super::vm_tab::render(frame, &app.vm_tab, app.server, lang, slots[2]),
         _ => usage(frame, app, slots[2]),
     }
     let keys = if app.modal.is_some() {
@@ -1170,6 +1171,7 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &App) {
             0 => Messages::keys_overview(lang),
             1 => Messages::keys_activity(lang),
             2 => Messages::fields_enter_edit_s_save_tab_views(lang),
+            4 => super::vm_tab::hint(lang),
             _ => Messages::usage_refresh_hint(lang),
         }
     };
