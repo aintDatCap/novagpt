@@ -671,6 +671,7 @@ pub struct OwnedChatTab {
     owner: std::sync::Weak<Inner>,
     page: std::sync::Weak<Page>,
     id: String,
+    project: Option<String>,
 }
 
 /// Bounded observation from the original target, without foreground activation.
@@ -708,8 +709,11 @@ impl OwnedChatTab {
             return {{url:location.href, marker_present:!!last && (last.textContent || '').includes({marker})}};
         }})()"#)).await?;
         let raw = value["url"].as_str().ok_or(BrowserError::Protocol)?;
-        let url = project::conversation_url(raw)
-            .or_else(|| project::project_url(raw))
+        let url = project::owned_conversation_url(raw, self.project.as_deref())
+            .or_else(|| {
+                project::project_url(raw)
+                    .filter(|url| Some(url.as_str()) == self.project.as_deref())
+            })
             .ok_or(BrowserError::Protocol)?;
         let marker_present = value["marker_present"]
             .as_bool()
@@ -737,6 +741,7 @@ impl ChatGptBrowser {
             owner: Arc::downgrade(&self.inner),
             page: Arc::downgrade(&page),
             id: id.to_owned(),
+            project: self.project_url(),
         })
     }
     pub fn new(
@@ -3003,6 +3008,95 @@ mod tests {
         assert!(state.lock().await.released, "real Send was clicked");
         browser.shutdown().await;
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn owned_tab_observation_refuses_replaced_page() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+        let (port, _, driver) = spawn_mock().await;
+        let browser = ChatGptBrowser::with_test_session(test_session(port).await);
+        browser.open("owned-test").await.unwrap();
+        assert!(
+            browser.owned_chat_tab("owned-test").await.is_err(),
+            "no CDP, no lease"
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target = {
+            let mut pages = browser.inner.pages.lock().await;
+            let page = Arc::get_mut(pages.get_mut("owned-test").unwrap()).unwrap();
+            let handle = page.transport.handle().to_owned();
+            page.background = Some(BackgroundTarget::new(port, &handle).unwrap());
+            page.ever_submitted.store(true, Ordering::Release);
+            handle
+                .strip_prefix("CDwindow-")
+                .unwrap_or(&handle)
+                .to_owned()
+        };
+        let marker = "a".repeat(64);
+        let expected = marker.clone();
+        let cdp = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /json/list "));
+            loop {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let body = json!([{"id":target,"type":"page","webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/{target}")}]).to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            reader
+                .get_mut()
+                .write_all(response.as_bytes())
+                .await
+                .unwrap();
+            drop(reader);
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(socket).await.unwrap();
+            let msg = ws.next().await.unwrap().unwrap();
+            let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+            assert_eq!(req["method"], "Runtime.evaluate");
+            assert!(
+                req["params"]["expression"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&expected)
+            );
+            let body = json!({"id":req["id"],"result":{"result":{"value":{"url":"https://chatgpt.com/c/fixture","marker_present":true}}}});
+            ws.send(Message::Text(body.to_string().into()))
+                .await
+                .unwrap();
+        });
+        let lease = browser.owned_chat_tab("owned-test").await.unwrap();
+        let observed = lease.observe(&marker).await.unwrap();
+        assert!(observed.marker_present);
+        assert_eq!(observed.url, "https://chatgpt.com/c/fixture");
+        cdp.await.unwrap();
+        let original = browser
+            .inner
+            .pages
+            .lock()
+            .await
+            .remove("owned-test")
+            .unwrap();
+        browser.open("owned-test").await.unwrap();
+        // Original still alive, but the ID now maps to a different allocation.
+        assert!(matches!(
+            lease.observe(&marker).await,
+            Err(BrowserError::Unavailable)
+        ));
+        drop(original);
+        browser.shutdown().await;
+        driver.abort();
     }
 
     #[tokio::test]

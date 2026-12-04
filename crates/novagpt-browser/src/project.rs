@@ -63,9 +63,52 @@ pub fn conversation_url(raw: &str) -> Option<String> {
     Some(format!("{ORIGIN}/c/{}", segments[1]))
 }
 
+/// Observation-only project conversation form. Do not broaden reopen URLs.
+/// Accept only the configured project when a project prefix is present.
+pub fn owned_conversation_url(raw: &str, expected_project: Option<&str>) -> Option<String> {
+    if let Some(url) = conversation_url(raw) {
+        return Some(url);
+    }
+    let segments = path_segments(raw)?;
+    if segments.len() != 4
+        || segments[0] != "g"
+        || segments[2] != "c"
+        || !safe_segment(&segments[3])
+    {
+        return None;
+    }
+    let project = project_url(&format!("{ORIGIN}/g/{}/project", segments[1]))?;
+    if Some(project.as_str()) != expected_project {
+        return None;
+    }
+    Some(format!("{ORIGIN}/g/{}/c/{}", segments[1], segments[3]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owned_conversation_requires_exact_project() {
+        let project = "https://chatgpt.com/g/g-p-fixture/project";
+        let url = "https://chatgpt.com/g/g-p-fixture/c/abc";
+        assert_eq!(
+            owned_conversation_url(url, Some(project)).as_deref(),
+            Some(url)
+        );
+        assert!(owned_conversation_url(url, None).is_none());
+        assert!(
+            owned_conversation_url(url, Some("https://chatgpt.com/g/g-p-other/project")).is_none()
+        );
+        assert!(
+            owned_conversation_url(
+                "https://chatgpt.com.evil.test/g/g-p-fixture/c/abc",
+                Some(project)
+            )
+            .is_none()
+        );
+        assert!(conversation_url(url).is_none());
+    }
 
     #[test]
     fn project_urls_are_normalized_or_rejected() {
