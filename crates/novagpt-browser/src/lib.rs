@@ -664,7 +664,81 @@ pub struct ChatGptBrowser {
     inner: Arc<Inner>,
 }
 
+/// Non-transferable local handle to the exact page allocation opened by this
+/// browser instance. It cannot authorize a remote MCP request by itself.
+#[derive(Clone)]
+pub struct OwnedChatTab {
+    owner: std::sync::Weak<Inner>,
+    page: std::sync::Weak<Page>,
+    id: String,
+}
+
+/// Bounded observation from the original target, without foreground activation.
+pub struct OwnedChatObservation {
+    pub url: String,
+    pub marker_present: bool,
+}
+
+impl OwnedChatTab {
+    /// Observe only the URL and whether the last user turn contains a locally
+    /// supplied 256-bit hex marker. Never return the turn text or log the marker.
+    pub async fn observe(&self, marker: &str) -> Result<OwnedChatObservation, BrowserError> {
+        if marker.len() != 64 || !marker.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(BrowserError::Protocol);
+        }
+        let owner = self.owner.upgrade().ok_or(BrowserError::Unavailable)?;
+        let page = self.page.upgrade().ok_or(BrowserError::Unavailable)?;
+        let current = || async {
+            owner
+                .pages
+                .lock()
+                .await
+                .get(&self.id)
+                .is_some_and(|p| Arc::ptr_eq(p, &page))
+                && !page.transport.is_closed()
+                && !page.cancelled.load(Ordering::Acquire)
+        };
+        if !current().await || page.background.is_none() {
+            return Err(BrowserError::Unavailable);
+        }
+        let marker = serde_json::to_string(marker).map_err(|_| BrowserError::Protocol)?;
+        let value = page.eval(&format!(r#"(() => {{
+            const users = document.querySelectorAll('[data-message-author-role="user"]');
+            const last = users[users.length - 1];
+            return {{url:location.href, marker_present:!!last && (last.textContent || '').includes({marker})}};
+        }})()"#)).await?;
+        let raw = value["url"].as_str().ok_or(BrowserError::Protocol)?;
+        let url = project::conversation_url(raw)
+            .or_else(|| project::project_url(raw))
+            .ok_or(BrowserError::Protocol)?;
+        let marker_present = value["marker_present"]
+            .as_bool()
+            .ok_or(BrowserError::Protocol)?
+            && page.ever_submitted.load(Ordering::Acquire);
+        if !current().await {
+            return Err(BrowserError::Unavailable);
+        }
+        Ok(OwnedChatObservation {
+            url,
+            marker_present,
+        })
+    }
+}
+
 impl ChatGptBrowser {
+    /// Capture the current owned target; later recovery/replacement does not
+    /// transfer this handle to the new page. No browser secrets are exposed.
+    pub async fn owned_chat_tab(&self, id: &str) -> Result<OwnedChatTab, BrowserError> {
+        let page = self.page(id).await?;
+        if page.background.is_none() {
+            return Err(BrowserError::Unavailable);
+        }
+        Ok(OwnedChatTab {
+            owner: Arc::downgrade(&self.inner),
+            page: Arc::downgrade(&page),
+            id: id.to_owned(),
+        })
+    }
     pub fn new(
         executable: impl AsRef<Path>,
         profile: impl AsRef<Path>,

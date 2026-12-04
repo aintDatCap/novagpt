@@ -117,3 +117,7 @@ CLI-managed agent managers keep a private, versioned, atomically replaced histor
 ### Structured MCP failures
 
 Tool errors preserve their human-readable message and include an additive stable `error_code` in structured content. Core filesystem/workspace errors and agent errors have distinct typed classifications; other external errors use `external_failure`. The audit retains the original tool event and a separate bounded tool/error classifier, not tool arguments or arbitrary error messages. HTTP status alone does not imply tool success.
+
+### Embedded owned-tab observation
+
+Embedders can capture `ChatGptBrowser::owned_chat_tab` after opening an owned worker page. The handle is tied to that page allocation and exact background CDP target; it refuses replacement, closure, cancellation, invalid origin/URL and missing CDP. `observe` returns only a validated URL and whether the most recent user turn contains a supplied hex marker after a local submission attempt. It never returns prompt text, activates the tab, or grants MCP authority. It is local liveness evidence, not proof of the origin of a remote request; the embedding application owns authentication and expiry.
