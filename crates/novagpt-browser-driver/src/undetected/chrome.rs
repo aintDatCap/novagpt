@@ -121,30 +121,19 @@ impl OwnedChrome {
 
 async fn healthy_browser(client: &reqwest::Client, port: u16) -> bool {
     const MAX_VERSION_BYTES: usize = 16 * 1024;
-    let Ok(mut response) = client
+    let Ok(response) = client
         .get(format!("http://127.0.0.1:{port}/json/version"))
         .send()
         .await
     else {
         return false;
     };
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|length| length > MAX_VERSION_BYTES as u64)
-    {
+    if !response.status().is_success() {
         return false;
     }
-    let mut body = Vec::new();
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) if chunk.len() <= MAX_VERSION_BYTES - body.len() => {
-                body.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            _ => return false,
-        }
-    }
+    let Ok(body) = super::read_bounded_body(response, MAX_VERSION_BYTES).await else {
+        return false;
+    };
     serde_json::from_slice::<serde_json::Value>(&body)
         .is_ok_and(|value| valid_browser_endpoint(port, &value))
 }

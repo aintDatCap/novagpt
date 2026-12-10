@@ -46,9 +46,6 @@ struct Cli {
     /// Launch interactive Ratatui setup for the selected workspace.
     #[arg(long)]
     setup: bool,
-    /// Optional read-only NovaGPT workspace folder to import connection settings from.
-    #[arg(long)]
-    novagpt_source: Option<PathBuf>,
     /// Extra explicitly approved workspace root; repeatable.
     #[arg(long = "allow-root")]
     allow_root: Vec<PathBuf>,
@@ -128,7 +125,7 @@ enum Command {
         /// Explicitly expose token-protected MCP HTTP through an owned ngrok process.
         #[arg(long, conflicts_with = "no_ngrok")]
         ngrok: bool,
-        /// Disable ngrok even if imported workspace settings enable it.
+        /// Disable ngrok even if saved settings enable it.
         #[arg(long)]
         no_ngrok: bool,
         /// Optional stable ngrok hostname (must already be available to your account).
@@ -829,14 +826,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             local.vm_enabled = true;
             local.validate()?;
         }
-        let mut profiles = Vec::new();
-        if let Some(folder) = cli.novagpt_source.as_deref() {
-            let imported = settings::discover_novagpt_workspace(folder)?;
-            profiles.push(imported);
-        }
         let handle = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || tui::run(root, local, cli.setup, profiles, handle))
-            .await??;
+        tokio::task::spawn_blocking(move || tui::run(root, local, cli.setup, handle)).await??;
         return Ok(());
     }
 

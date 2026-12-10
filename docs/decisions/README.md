@@ -25,3 +25,7 @@ Use an ADR for changes to crate/dependency boundaries, MCP protocol or schema co
 | [0008 — Chrome for Testing only](0008-chrome-for-testing-only.md) | Accepted | One managed driver selection, download and archive layout; reject obsolete milestones |
 | [0009 — Guarded file handles and command ownership](0009-guarded-io-and-command-ownership.md) | Accepted | Platform-guarded file handles and bounded process ownership, no sandbox claim |
 | [0010 — Browser owner generation](0010-browser-owner-generation.md) | Accepted | Generation-checked recovery, terminal shutdown and shared browser ownership |
+| [0011 — One current MCP search and JSON result contract](0011-object-results-and-shared-search.md) | Accepted | Shared guarded search engine and object-shaped success responses |
+| [0012 — One private settings editor](0012-single-settings-editor.md) | Accepted | Retire project-local imports and synthetic wizard state |
+| [0013 — Shared bounded loopback CDP transport](0013-shared-cdp-transport.md) | Accepted | Shared exact-target wire transport with distinct authorization policies |
+| [0014 — One approved VM artifact publication path](0014-vm-artifact-publication.md) | Accepted | Stage and publish complete approved disks and ISO media without legacy migration |

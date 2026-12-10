@@ -105,23 +105,7 @@ impl WebDriverClient {
 }
 
 async fn read_json(response: reqwest::Response, limit: usize) -> Result<Value, UpstreamError> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit as u64)
-    {
-        return Err(UpstreamError::TooLarge);
-    }
-    let mut response = response;
-    let mut body = Vec::new();
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) if chunk.len() <= limit - body.len() => {
-                body.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            _ => return Err(UpstreamError::TooLarge),
-        }
-    }
+    let body = super::read_bounded_body(response, limit).await?;
     serde_json::from_slice(&body).map_err(|_| UpstreamError::Protocol)
 }
 

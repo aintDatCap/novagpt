@@ -1,14 +1,11 @@
 //! Explicit read-only Chrome CDP bridge for *manually opened* tabs.
 //! Independent of ChatGptBrowser and its subagent-owned profile.
 //! No arbitrary JS, cookies, storage, navigation, or input actions are exposed.
-use futures_util::{SinkExt, StreamExt};
-use reqwest::{Client, Url, redirect::Policy};
-use serde::{Deserialize, Serialize};
+use novagpt_browser_driver::undetected::{CdpEndpoint, CdpTarget, UpstreamError, valid_target_id};
+use reqwest::Url;
+use serde::Serialize;
 use serde_json::{Value, json};
-use std::time::Duration;
 use thiserror::Error;
-use tokio::time::timeout;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 const MAX_TEXT: usize = 32_000;
 const MAX_TABS: usize = 32;
@@ -68,22 +65,10 @@ pub struct BrowserTabText {
     pub truncated: bool,
 }
 
-#[derive(Debug, Deserialize)]
-struct CdpTarget {
-    id: String,
-    #[serde(rename = "type")]
-    target_type: String,
-    title: String,
-    url: String,
-    #[serde(rename = "webSocketDebuggerUrl")]
-    websocket: Option<String>,
-}
-
 #[derive(Clone)]
 pub struct BrowserBridge {
-    port: u16,
     origin: String,
-    http: Client,
+    endpoint: CdpEndpoint,
 }
 
 fn approved_origin(input: &str) -> Result<String, BridgeError> {
@@ -104,10 +89,6 @@ fn approved_origin(input: &str) -> Result<String, BridgeError> {
     Ok(url.origin().ascii_serialization())
 }
 
-fn target_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.bytes().all(|ch| ch.is_ascii_hexdigit())
-}
-
 impl BrowserBridge {
     /// Caller must explicitly enable this adapter at server startup.
     /// The user starts their own *separate* Chrome remote-debugging instance.
@@ -116,13 +97,8 @@ impl BrowserBridge {
             return Err(BridgeError::Unavailable);
         }
         let origin = approved_origin(origin)?;
-        let http = Client::builder()
-            .no_proxy()
-            .redirect(Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| BridgeError::Unavailable)?;
-        Ok(Self { port, origin, http })
+        let endpoint = CdpEndpoint::new(port).map_err(|_| BridgeError::Unavailable)?;
+        Ok(Self { origin, endpoint })
     }
 
     pub fn origin(&self) -> &str {
@@ -130,32 +106,17 @@ impl BrowserBridge {
     }
 
     async fn targets(&self) -> Result<Vec<CdpTarget>, BridgeError> {
-        let url = format!("http://127.0.0.1:{}/json/list", self.port);
-        let response = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|_| BridgeError::Unavailable)?;
-        if !response.status().is_success() {
-            return Err(BridgeError::Unavailable);
-        }
-        if response
-            .content_length()
-            .is_some_and(|len| len > 128 * 1024)
-        {
-            return Err(BridgeError::TooLarge);
-        }
-        let body = response.bytes().await.map_err(|_| BridgeError::Protocol)?;
-        if body.len() > 128 * 1024 {
-            return Err(BridgeError::TooLarge);
-        }
-        serde_json::from_slice::<Vec<CdpTarget>>(&body).map_err(|_| BridgeError::Protocol)
+        self.endpoint.targets().await.map_err(|error| match error {
+            UpstreamError::WebDriver => BridgeError::Unavailable,
+            UpstreamError::Timeout => BridgeError::Timeout,
+            UpstreamError::TooLarge => BridgeError::TooLarge,
+            _ => BridgeError::Protocol,
+        })
     }
 
     fn approved(&self, target: &CdpTarget) -> bool {
-        target.target_type == "page"
-            && target_id(&target.id)
+        target.kind == "page"
+            && valid_target_id(&target.id)
             && Url::parse(&target.url).ok().is_some_and(|url| {
                 url.origin().ascii_serialization() == self.origin && url.scheme() == "https"
             })
@@ -176,7 +137,7 @@ impl BrowserBridge {
     }
 
     pub async fn read_tab(&self, id: &str) -> Result<BrowserTabText, BridgeError> {
-        if !target_id(id) {
+        if !valid_target_id(id) {
             return Err(BridgeError::NotApproved);
         }
         let target = self
@@ -185,59 +146,25 @@ impl BrowserBridge {
             .into_iter()
             .find(|tab| tab.id == id && self.approved(tab))
             .ok_or(BridgeError::NotApproved)?;
-        let ws = target.websocket.as_deref().ok_or(BridgeError::Protocol)?;
-        let prefix = format!("ws://127.0.0.1:{}/devtools/page/", self.port);
-        let localhost = format!("ws://localhost:{}/devtools/page/", self.port);
-        if ws != format!("{prefix}{id}") && ws != format!("{localhost}{id}") {
-            return Err(BridgeError::Protocol);
-        }
-        let (mut stream, _) = timeout(Duration::from_secs(5), connect_async(ws))
-            .await
-            .map_err(|_| BridgeError::Timeout)?
-            .map_err(|_| BridgeError::Protocol)?;
         // Guard against a navigation to a different origin after /json/list.
         let guarded_expression = format!(
             "(() => {{ if (location.origin !== {}) return {{ denied: true }}; return {{ denied: false, text: ({VISIBLE_TEXT}) }}; }})()",
             json!(self.origin)
         );
-        let command = json!({
-            "id": 1,
-            "method": "Runtime.evaluate",
-            "params": { "expression": guarded_expression, "returnByValue": true, "awaitPromise": true }
-        });
-        stream
-            .send(Message::Text(command.to_string().into()))
+        let reply = self
+            .endpoint
+            .evaluate(&target, &guarded_expression)
             .await
-            .map_err(|_| BridgeError::Protocol)?;
-        let reply = timeout(Duration::from_secs(8), async {
-            while let Some(frame) = stream.next().await {
-                let frame = frame.map_err(|_| BridgeError::Protocol)?;
-                if let Message::Text(text) = frame {
-                    let value: Value =
-                        serde_json::from_str(&text).map_err(|_| BridgeError::Protocol)?;
-                    if value["id"] == 1 {
-                        if value.get("error").is_some()
-                            || value["result"].get("exceptionDetails").is_some()
-                        {
-                            return Err(BridgeError::Protocol);
-                        }
-                        return Ok(value);
-                    }
-                }
-            }
-            Err(BridgeError::Protocol)
-        })
-        .await
-        .map_err(|_| BridgeError::Timeout)??;
-        if reply
-            .pointer("/result/result/value/denied")
-            .and_then(Value::as_bool)
-            != Some(false)
-        {
+            .map_err(|error| match error {
+                UpstreamError::Timeout => BridgeError::Timeout,
+                UpstreamError::TooLarge => BridgeError::TooLarge,
+                _ => BridgeError::Protocol,
+            })?;
+        if reply.get("denied").and_then(Value::as_bool) != Some(false) {
             return Err(BridgeError::NotApproved);
         }
         let text = reply
-            .pointer("/result/result/value/text")
+            .get("text")
             .and_then(Value::as_str)
             .ok_or(BridgeError::Protocol)?;
         let truncated = text.chars().count() > MAX_TEXT;
@@ -254,6 +181,8 @@ impl BrowserBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
 
     #[test]
     fn approves_explicit_https_origin_only() {
@@ -273,7 +202,7 @@ mod tests {
         assert_eq!(bridge.origin(), "https://www.instagram.com");
         let valid = CdpTarget {
             id: "abcd12".into(),
-            target_type: "page".into(),
+            kind: "page".into(),
             title: "Private".into(),
             url: "https://www.instagram.com/example/".into(),
             websocket: None,

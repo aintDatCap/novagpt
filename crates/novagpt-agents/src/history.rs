@@ -163,7 +163,7 @@ impl Record {
             id: self.id.clone(), workspace_id: self.workspace_id.clone(), role: self.role,
             state: if interrupted { AgentState::Failed } else { self.state },
             backend: "historical".into(), model: "unavailable".into(), connector_name: None, vm: None,
-            capability_status: "historical".into(), result: None,
+            result: None,
             error: Some(if interrupted { "Execution interrupted by server restart; verify workspace and start a new worker. No automatic replay." } else { "Historical metadata only; result and credentials were not persisted." }.into()),
             external_conversation: None, untrusted: true, patches_applied: 0, patched_paths: Vec::new(),
             files_created: 0, created_paths: Vec::new(), epoch: self.epoch, activity_sequence: 0,

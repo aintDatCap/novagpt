@@ -35,7 +35,7 @@ novagpt --setup
 
 Or run `novagpt --root /absolute/path/to/your-project --setup`. On Windows, use the corresponding absolute Windows path.
 
-Follow the guided setup, verify the selected workspace, and save. You can explicitly allow additional directories later in Settings. NovaGPT stores preferences per operating-system user, separately from the project folder; the default server port is `8787`.
+Verify the selected workspace, edit the Settings page, and press S to save and install the launcher. You can explicitly allow additional directories later in Settings. NovaGPT stores preferences per operating-system user, separately from the project folder; the default server port is `8787`.
 
 After setup, launch the **Overview / Activity / Settings** interface with `novagpt`. Navigation: arrows and Enter to select, Tab to switch pages, `s` to save preferences, `a` for advanced actions and `?` for help.
 

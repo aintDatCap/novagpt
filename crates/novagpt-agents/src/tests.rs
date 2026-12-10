@@ -175,7 +175,6 @@ async fn three_implementers_receive_one_distinct_assignment_per_tab() {
     drop(prompts);
     for (id, code, _) in &workers {
         let status = manager.status(Some(id)).await.expect("status");
-        assert_eq!(status.agents[0].capability_status, "unchecked");
         assert_eq!(status.agents[0].state, AgentState::Running);
         manager
             .finished(id, code, "completed")
@@ -783,7 +782,6 @@ async fn unnamed_read_only_roles_can_spawn_from_legacy_mcp_clients() {
             .await
             .expect("read-only spawn without client-owned alias");
         assert_eq!(info.connector_name, None);
-        assert_eq!(info.capability_status, "unchecked");
         let finished = manager.wait(&info.id, 2).await.expect("worker result");
         assert!(!finished.timed_out);
         assert_eq!(finished.agent.state, AgentState::Completed);
@@ -2093,10 +2091,15 @@ async fn completion_callback_blocks_new_messages_until_backend_cleanup() {
         manager.message(&info.id, "next task").await,
         Err(AgentError::Busy)
     ));
-    assert!(matches!(
-        manager.result(&info.id).await.unwrap().state,
-        AgentState::Running
-    ));
+    let running = manager.result(&info.id).await.unwrap();
+    assert_eq!(running.state, AgentState::Running);
+    assert!(running.result.is_none());
+    assert!(
+        serde_json::to_value(&running)
+            .unwrap()
+            .get("capability_status")
+            .is_none()
+    );
     backend.release_complete.notify_one();
     assert_eq!(
         callback.await.unwrap().unwrap().state,

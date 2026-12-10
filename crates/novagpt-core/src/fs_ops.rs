@@ -1,6 +1,6 @@
 use crate::guarded_file::{FileAccess, read_bounded, replace_contents};
 use crate::workspace::{NovaError, NovaResult, WorkspaceRegistry, blocked};
-use grep_regex::RegexMatcher;
+use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{SearcherBuilder, sinks::UTF8};
 use ignore::WalkBuilder;
 use serde::Serialize;
@@ -220,31 +220,59 @@ impl WorkspaceRegistry {
         Ok(result)
     }
 
-    /// Regex search using ripgrep's matcher, searcher and ignore-aware walker.
-    /// Unlike the existing literal search, this respects .gitignore/.ignore
-    /// and skips hidden files. All matches are still bounded by core guards.
+    /// Both entrypoints use the same guarded, ignore-aware line engine.
     pub fn grep(
         &self,
         id: Option<&str>,
         pattern: &str,
         max_results: usize,
     ) -> NovaResult<Vec<SearchHit>> {
+        self.search_lines(id, pattern, false, max_results)
+    }
+
+    pub fn search(
+        &self,
+        id: Option<&str>,
+        text: &str,
+        max_results: usize,
+    ) -> NovaResult<Vec<SearchHit>> {
+        self.search_lines(id, text, true, max_results)
+    }
+
+    fn search_lines(
+        &self,
+        id: Option<&str>,
+        pattern: &str,
+        literal: bool,
+        max_results: usize,
+    ) -> NovaResult<Vec<SearchHit>> {
         if pattern.is_empty() || pattern.len() > 4096 {
             return Err(NovaError::InvalidInput(
-                "regex pattern must be 1..=4096 bytes".into(),
+                "search pattern must be 1..=4096 bytes".into(),
             ));
         }
-        let matcher = RegexMatcher::new_line_matcher(pattern)
-            .map_err(|_| NovaError::InvalidInput("invalid regex pattern".into()))?;
+        let matcher = RegexMatcherBuilder::new()
+            .fixed_strings(literal)
+            .line_terminator(Some(b'\n'))
+            .build(pattern)
+            .map_err(|_| NovaError::InvalidInput("invalid line search pattern".into()))?;
         let root = self.workspace(id)?.root;
         let limit = max_results.clamp(1, 2000);
         let max_bytes = self.max_read_bytes();
         let mut hits = Vec::new();
         let mut walker = WalkBuilder::new(&root);
+        let walk_root = root.clone();
         walker
+            .filter_entry(move |entry| {
+                entry
+                    .path()
+                    .strip_prefix(&walk_root)
+                    .is_ok_and(|path| !blocked(path))
+            })
             .max_depth(Some(12))
             .follow_links(false)
             .require_git(false);
+        let mut searcher = SearcherBuilder::new().line_number(true).build();
         for entry in walker.build().take(15_000) {
             let Ok(entry) = entry else { continue };
             if !entry.file_type().is_some_and(|kind| kind.is_file()) {
@@ -253,9 +281,6 @@ impl WorkspaceRegistry {
             let Ok(relative) = entry.path().strip_prefix(&root) else {
                 continue;
             };
-            if blocked(relative) {
-                continue;
-            }
             let Some(relative_str) = relative.to_str() else {
                 continue;
             };
@@ -269,7 +294,6 @@ impl WorkspaceRegistry {
             if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
                 continue;
             }
-            let mut searcher = SearcherBuilder::new().line_number(true).build();
             let result = searcher.search_slice(
                 &matcher,
                 &bytes,
@@ -291,47 +315,6 @@ impl WorkspaceRegistry {
             }
             if hits.len() >= limit {
                 break;
-            }
-        }
-        Ok(hits)
-    }
-
-    pub fn search(
-        &self,
-        id: Option<&str>,
-        text: &str,
-        max_results: usize,
-    ) -> NovaResult<Vec<SearchHit>> {
-        if text.is_empty() {
-            return Err(NovaError::InvalidInput("query is required".into()));
-        }
-        let root = self.workspace(id)?.root;
-        let mut paths = Vec::new();
-        walk(Path::new(&root), Path::new(&root), 12, 15_000, &mut paths)?;
-        let mut hits = Vec::new();
-        for item in paths {
-            if item.kind != "file" {
-                continue;
-            }
-            let target = self.resolve(id, &item.path, false)?;
-            if let Ok(bytes) = self.guarded_read(id, &target, self.max_read_bytes()) {
-                if bytes.contains(&0) {
-                    continue;
-                }
-                if let Ok(contents) = String::from_utf8(bytes) {
-                    for (n, line) in contents.lines().enumerate() {
-                        if line.contains(text) {
-                            hits.push(SearchHit {
-                                path: item.path.clone(),
-                                line: n + 1,
-                                text: line.chars().take(400).collect(),
-                            });
-                            if hits.len() >= max_results.clamp(1, 2000) {
-                                return Ok(hits);
-                            }
-                        }
-                    }
-                }
             }
         }
         Ok(hits)
@@ -662,6 +645,28 @@ mod tests {
             r.grep(None, &"a".repeat(4097), 5),
             Err(NovaError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn literal_search_uses_the_same_guarded_walker_and_line_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = WorkspaceRegistry::new(tmp.path(), &[]).unwrap();
+        fs::write(tmp.path().join(".gitignore"), "ignored.txt\n").unwrap();
+        fs::write(tmp.path().join("ignored.txt"), "a.b\n").unwrap();
+        fs::write(tmp.path().join(".hidden"), "a.b\n").unwrap();
+        fs::write(tmp.path().join("visible.txt"), "axb\na.b\r\na.b\n").unwrap();
+        fs::write(tmp.path().join("binary.txt"), b"a.b\n\0").unwrap();
+        let literal = r.search(None, "a.b", 100).unwrap();
+        assert_eq!(literal.len(), 2);
+        assert!(
+            literal
+                .iter()
+                .all(|hit| hit.path == "visible.txt" && hit.text == "a.b")
+        );
+        assert_eq!(literal[0].line, 2);
+        assert_eq!(r.grep(None, "a.b", 100).unwrap().len(), 3);
+        assert_eq!(r.search(None, "a.b", 1).unwrap().len(), 1);
+        assert!(r.search(None, &"a".repeat(4097), 10).is_err());
     }
 
     #[cfg(unix)]

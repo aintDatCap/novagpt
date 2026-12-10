@@ -149,7 +149,7 @@ impl DriverFetcher for HttpFetcher {
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|_| UpstreamError::Download)?;
-        let mut response = client
+        let response = client
             .get(url)
             .send()
             .await
@@ -157,23 +157,7 @@ impl DriverFetcher for HttpFetcher {
         if !response.status().is_success() {
             return Err(UpstreamError::Download);
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > limit as u64)
-        {
-            return Err(UpstreamError::TooLarge);
-        }
-        let mut body = Vec::new();
-        loop {
-            match response.chunk().await {
-                Ok(Some(chunk)) if chunk.len() <= limit - body.len() => {
-                    body.extend_from_slice(&chunk);
-                }
-                Ok(None) => break,
-                _ => return Err(UpstreamError::TooLarge),
-            }
-        }
-        Ok(body)
+        super::read_bounded_body(response, limit).await
     }
 }
 

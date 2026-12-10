@@ -18,7 +18,7 @@ mod profile;
 mod service;
 mod webdriver;
 
-pub use background::BackgroundTarget;
+pub use background::{BackgroundTarget, CdpEndpoint, CdpTarget, valid_target_id};
 pub use chrome::{detect_chrome_version, detect_driver_version, discover_chrome};
 pub use error::UpstreamError;
 pub use install::{ChromeDriverStore, DriverFetcher, HttpFetcher, InstallRequest, InstalledDriver};
@@ -50,3 +50,29 @@ pub use patch::{PatchReport, PatchStatus, binary_version, is_patched, patch_driv
 pub use platform::{ChromeVersion, Platform, parse_launcher_output};
 pub use service::ChromeDriverService;
 pub use webdriver::{WebDriverClient, WebDriverSession, WebDriverTab, WebElement};
+
+// All browser HTTP consumers enforce limits while streaming, not after
+// allocating an entire response (including chunked bodies).
+pub(crate) async fn read_bounded_body(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, UpstreamError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(UpstreamError::TooLarge);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| UpstreamError::Protocol)?
+    {
+        if chunk.len() > limit - body.len() {
+            return Err(UpstreamError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}

@@ -7,7 +7,10 @@ use reqwest::{Client, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::time::{Duration, timeout};
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
 
 use super::UpstreamError;
 
@@ -17,27 +20,33 @@ const MAX_EXPRESSION_BYTES: usize = 256 * 1024;
 
 #[derive(Clone)]
 pub struct BackgroundTarget {
-    port: u16,
+    endpoint: CdpEndpoint,
     id: String,
+}
+
+/// Shared loopback transport; authorization of the target belongs to callers.
+#[derive(Clone)]
+pub struct CdpEndpoint {
+    port: u16,
     http: Client,
 }
 
-#[derive(Deserialize)]
-struct TargetInfo {
-    id: String,
+#[derive(Debug, Deserialize)]
+pub struct CdpTarget {
+    pub id: String,
     #[serde(rename = "type")]
-    kind: String,
+    pub kind: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub url: String,
     #[serde(rename = "webSocketDebuggerUrl")]
-    websocket: Option<String>,
+    pub websocket: Option<String>,
 }
 
-impl BackgroundTarget {
-    pub fn new(port: u16, handle: &str) -> Result<Self, UpstreamError> {
-        // ChromeDriver may return the raw target ID or prefix it with
-        // CDwindow-. Match that exact ID in the owned Chrome target list;
-        // never fall back to the first or an unrelated tab.
-        let id = handle.strip_prefix("CDwindow-").unwrap_or(handle);
-        if port == 0 || !valid_target_id(id) {
+impl CdpEndpoint {
+    pub fn new(port: u16) -> Result<Self, UpstreamError> {
+        if port == 0 {
             return Err(UpstreamError::Protocol);
         }
         let http = Client::builder()
@@ -46,52 +55,43 @@ impl BackgroundTarget {
             .timeout(Duration::from_secs(5))
             .build()
             .map_err(|_| UpstreamError::Protocol)?;
-        Ok(Self {
-            port,
-            id: id.to_owned(),
-            http,
-        })
+        Ok(Self { port, http })
     }
 
-    async fn websocket(&self) -> Result<String, UpstreamError> {
+    pub async fn targets(&self) -> Result<Vec<CdpTarget>, UpstreamError> {
         let response = self
             .http
             .get(format!("http://127.0.0.1:{}/json/list", self.port))
             .send()
             .await
             .map_err(|_| UpstreamError::WebDriver)?;
-        if !response.status().is_success()
-            || response
-                .content_length()
-                .is_some_and(|len| len > MAX_TARGETS_BYTES as u64)
-        {
+        if !response.status().is_success() {
+            return Err(UpstreamError::WebDriver);
+        }
+        let bytes = super::read_bounded_body(response, MAX_TARGETS_BYTES).await?;
+        serde_json::from_slice(&bytes).map_err(|_| UpstreamError::Protocol)
+    }
+
+    fn websocket(&self, target: &CdpTarget) -> Result<String, UpstreamError> {
+        if target.kind != "page" || !valid_target_id(&target.id) {
             return Err(UpstreamError::Protocol);
         }
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| UpstreamError::Protocol)?;
-        if bytes.len() > MAX_TARGETS_BYTES {
-            return Err(UpstreamError::TooLarge);
-        }
-        let targets: Vec<TargetInfo> =
-            serde_json::from_slice(&bytes).map_err(|_| UpstreamError::Protocol)?;
-        let target = targets
-            .into_iter()
-            .find(|target| target.id == self.id && target.kind == "page")
-            .ok_or(UpstreamError::WebDriver)?;
-        let ws = target.websocket.ok_or(UpstreamError::Protocol)?;
-        let expected = format!("ws://127.0.0.1:{}/devtools/page/{}", self.port, self.id);
-        let localhost = format!("ws://localhost:{}/devtools/page/{}", self.port, self.id);
+        let ws = target.websocket.as_deref().ok_or(UpstreamError::Protocol)?;
+        let expected = format!("ws://127.0.0.1:{}/devtools/page/{}", self.port, target.id);
+        let localhost = format!("ws://localhost:{}/devtools/page/{}", self.port, target.id);
         if ws != expected && ws != localhost {
             return Err(UpstreamError::Protocol);
         }
-        Ok(ws)
+        Ok(expected)
     }
 
     /// Commands are ordered on one CDP socket. The target is immutable and
     /// independently selected; worker A cannot change worker B's tab.
-    pub async fn commands(&self, requests: &[(&str, Value)]) -> Result<Vec<Value>, UpstreamError> {
+    async fn commands_for(
+        &self,
+        target: &CdpTarget,
+        requests: &[(&str, Value)],
+    ) -> Result<Vec<Value>, UpstreamError> {
         if requests.is_empty() || requests.len() > 4 {
             return Err(UpstreamError::Protocol);
         }
@@ -109,11 +109,17 @@ impl BackgroundTarget {
                 return Err(UpstreamError::Protocol);
             }
         }
-        let ws = self.websocket().await?;
-        let (mut socket, _) = timeout(Duration::from_secs(5), connect_async(ws))
-            .await
-            .map_err(|_| UpstreamError::Timeout)?
-            .map_err(|_| UpstreamError::WebDriver)?;
+        let ws = self.websocket(target)?;
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_REPLY_BYTES))
+            .max_frame_size(Some(MAX_REPLY_BYTES));
+        let (mut socket, _) = timeout(
+            Duration::from_secs(5),
+            connect_async_with_config(ws, Some(config), false),
+        )
+        .await
+        .map_err(|_| UpstreamError::Timeout)?
+        .map_err(|_| UpstreamError::WebDriver)?;
         let mut results = Vec::with_capacity(requests.len());
         for (index, (method, params)) in requests.iter().enumerate() {
             let id = index + 1;
@@ -124,7 +130,12 @@ impl BackgroundTarget {
                 .map_err(|_| UpstreamError::WebDriver)?;
             let response = timeout(Duration::from_secs(15), async {
                 while let Some(frame) = socket.next().await {
-                    let frame = frame.map_err(|_| UpstreamError::Protocol)?;
+                    let frame = frame.map_err(|error| match error {
+                        tokio_tungstenite::tungstenite::Error::Capacity(_) => {
+                            UpstreamError::TooLarge
+                        }
+                        _ => UpstreamError::Protocol,
+                    })?;
                     if let Message::Text(text) = frame {
                         if text.len() > MAX_REPLY_BYTES {
                             return Err(UpstreamError::TooLarge);
@@ -148,6 +159,64 @@ impl BackgroundTarget {
         Ok(results)
     }
 
+    pub async fn evaluate(
+        &self,
+        target: &CdpTarget,
+        expression: &str,
+    ) -> Result<Value, UpstreamError> {
+        if expression.is_empty()
+            || expression.len() > MAX_EXPRESSION_BYTES
+            || expression.contains('\0')
+        {
+            return Err(UpstreamError::Protocol);
+        }
+        let results = self
+            .commands_for(
+                target,
+                &[(
+                    "Runtime.evaluate",
+                    json!({"expression":expression,"returnByValue":true,"awaitPromise":true}),
+                )],
+            )
+            .await?;
+        let result = results.into_iter().next().ok_or(UpstreamError::Protocol)?;
+        if result.get("exceptionDetails").is_some() {
+            return Err(UpstreamError::Protocol);
+        }
+        Ok(result
+            .pointer("/result/value")
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+}
+
+impl BackgroundTarget {
+    pub fn new(port: u16, handle: &str) -> Result<Self, UpstreamError> {
+        let id = handle.strip_prefix("CDwindow-").unwrap_or(handle);
+        if !valid_target_id(id) {
+            return Err(UpstreamError::Protocol);
+        }
+        Ok(Self {
+            endpoint: CdpEndpoint::new(port)?,
+            id: id.to_owned(),
+        })
+    }
+
+    async fn target(&self) -> Result<CdpTarget, UpstreamError> {
+        self.endpoint
+            .targets()
+            .await?
+            .into_iter()
+            .find(|target| target.id == self.id && target.kind == "page")
+            .ok_or(UpstreamError::WebDriver)
+    }
+
+    pub async fn commands(&self, requests: &[(&str, Value)]) -> Result<Vec<Value>, UpstreamError> {
+        self.endpoint
+            .commands_for(&self.target().await?, requests)
+            .await
+    }
+
     pub async fn command(&self, method: &str, params: Value) -> Result<Value, UpstreamError> {
         self.commands(&[(method, params)])
             .await?
@@ -165,29 +234,13 @@ impl BackgroundTarget {
     }
 
     pub async fn evaluate(&self, expression: &str) -> Result<Value, UpstreamError> {
-        if expression.is_empty()
-            || expression.len() > MAX_EXPRESSION_BYTES
-            || expression.contains('\0')
-        {
-            return Err(UpstreamError::Protocol);
-        }
-        let result = self
-            .command(
-                "Runtime.evaluate",
-                json!({"expression":expression,"returnByValue":true,"awaitPromise":true}),
-            )
-            .await?;
-        if result.get("exceptionDetails").is_some() {
-            return Err(UpstreamError::Protocol);
-        }
-        Ok(result
-            .pointer("/result/value")
-            .cloned()
-            .unwrap_or(Value::Null))
+        self.endpoint
+            .evaluate(&self.target().await?, expression)
+            .await
     }
 }
 
-fn valid_target_id(id: &str) -> bool {
+pub fn valid_target_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
@@ -209,6 +262,61 @@ mod tests {
             assert!(BackgroundTarget::new(9222, handle).is_err());
         }
         assert!(BackgroundTarget::new(0, "CDwindow-ABCD").is_err());
+    }
+
+    #[test]
+    fn exact_target_websocket_is_validated_and_normalized_to_loopback() {
+        let endpoint = CdpEndpoint::new(9222).unwrap();
+        let mut target = CdpTarget {
+            id: "abcd".into(),
+            kind: "page".into(),
+            title: String::new(),
+            url: String::new(),
+            websocket: Some("ws://localhost:9222/devtools/page/abcd".into()),
+        };
+        assert_eq!(
+            endpoint.websocket(&target).unwrap(),
+            "ws://127.0.0.1:9222/devtools/page/abcd"
+        );
+        for bad in [
+            "ws://127.0.0.1:9222/devtools/page/eeee",
+            "ws://127.0.0.1:9223/devtools/page/abcd",
+            "ws://example.com:9222/devtools/page/abcd",
+        ] {
+            target.websocket = Some(bad.into());
+            assert!(endpoint.websocket(&target).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn chunked_target_list_is_rejected_at_streaming_limit() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let body = vec![b'x'; MAX_TARGETS_BYTES + 1];
+            let header = format!("{:x}\r\n", body.len());
+            stream.write_all(header.as_bytes()).await.unwrap();
+            let _ = stream.write_all(&body).await;
+            let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
+        });
+        assert_eq!(
+            CdpEndpoint::new(port).unwrap().targets().await.unwrap_err(),
+            UpstreamError::TooLarge
+        );
+        server.await.unwrap();
     }
 
     /// Opt-in compositor smoke test. It touches only a disposable Chrome

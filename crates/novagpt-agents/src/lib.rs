@@ -116,12 +116,12 @@ struct Entry {
     activity_dropped_before: u64,
     allowed_paths: Vec<PathBuf>,
     patch_gate: Arc<Mutex<()>>,
-    epoch: u64,
     ready: bool,
     waiting_manual: bool,
     /// 0 until the execution completes; higher means completed later.
     completed_seq: u64,
-    updates: watch::Sender<AgentInfo>,
+    // Notifications carry no copy of the authoritative entry.
+    updates: watch::Sender<()>,
 }
 
 #[cfg(feature = "coding")]
@@ -165,7 +165,7 @@ impl Entry {
         .unwrap_or(u64::MAX);
         let event = ActivityEvent {
             id: self.info.id.clone(),
-            epoch: self.epoch,
+            epoch: self.info.epoch,
             sequence,
             timestamp_ms,
             kind: kind.to_owned(),
@@ -178,14 +178,14 @@ impl Entry {
         {
             self.activity_dropped_before = evicted.sequence;
         }
-        self.updates.send_replace(self.info.clone());
+        self.updates.send_replace(());
         Ok(event)
     }
 
     fn activity_since(&self, after_sequence: u64) -> AgentActivity {
         AgentActivity {
             id: self.info.id.clone(),
-            epoch: self.epoch,
+            epoch: self.info.epoch,
             state: self.info.state,
             cursor: self.info.activity_sequence,
             dropped_before: self.activity_dropped_before,
@@ -534,7 +534,6 @@ impl AgentManager {
             model: self.inner.backend.model().into(),
             connector_name: connector_name.map(str::to_owned),
             vm: vm_lease,
-            capability_status: "unchecked".into(),
             result: None,
             error: None,
             external_conversation: None,
@@ -554,18 +553,9 @@ impl AgentManager {
         }
         {
             let mut agents = self.inner.entries.lock().await;
-            if agents.len() >= MAX_RECORDS {
-                return Err(AgentError::RecordCapacity);
-            }
-            if agents
-                .values()
-                .filter(|a| matches!(a.info.state, AgentState::Running | AgentState::Waiting))
-                .count()
-                >= self.inner.max_agents
-            {
-                return Err(AgentError::Capacity);
-            }
-            let (updates, _) = watch::channel(info.clone());
+            // The admission gate is still held. Only spawn/follow-up can
+            // increase active records; no second capacity check is needed.
+            let (updates, _) = watch::channel(());
             agents.insert(
                 id.clone(),
                 Entry {
@@ -581,7 +571,6 @@ impl AgentManager {
                     activity_dropped_before: 0,
                     allowed_paths,
                     patch_gate: Arc::new(Mutex::new(())),
-                    epoch: 1,
                     ready: false,
                     waiting_manual: false,
                     completed_seq: 0,
@@ -664,7 +653,7 @@ impl AgentManager {
                 let still_observed = {
                     let entries = manager.inner.entries.lock().await;
                     entries.get(&id).is_some_and(|entry| {
-                        entry.epoch == epoch
+                        entry.info.epoch == epoch
                             && entry.info.state == AgentState::Running
                             && !entry.completion_claimed
                     })
@@ -693,7 +682,7 @@ impl AgentManager {
                 // An authenticated subagent callback may have already
                 // completed this run. A stale browser response must not
                 // overwrite its result or resurrect a cancelled agent.
-                if entry.epoch != epoch
+                if entry.info.epoch != epoch
                     || entry.info.state != AgentState::Running
                     || entry.completion_claimed
                 {
@@ -742,7 +731,7 @@ impl AgentManager {
                         entry.info.error = Some(reason.to_owned());
                     }
                 }
-                entry.updates.send_replace(entry.info.clone());
+                entry.updates.send_replace(());
             }
             let failed_tab = agents
                 .get(&id)
@@ -833,13 +822,15 @@ impl AgentManager {
             .lock()
             .await
             .get(id)
-            .is_some_and(|entry| entry.epoch == epoch && entry.info.state == AgentState::Running)
+            .is_some_and(|entry| {
+                entry.info.epoch == epoch && entry.info.state == AgentState::Running
+            })
     }
 
     async fn mark_ready(&self, id: &str, epoch: u64) {
         let mut agents = self.inner.entries.lock().await;
         if let Some(entry) = agents.get_mut(id)
-            && entry.epoch == epoch
+            && entry.info.epoch == epoch
             && entry.info.state == AgentState::Running
         {
             entry.ready = true;
@@ -988,9 +979,8 @@ impl AgentManager {
         if prompt.is_empty() {
             return Err(AgentError::Invalid);
         }
-        entry.epoch += 1;
-        entry.info.epoch = entry.epoch;
-        let epoch = entry.epoch;
+        entry.info.epoch += 1;
+        let epoch = entry.info.epoch;
         entry.completed_seq = 0;
         entry.info.state = AgentState::Running;
         entry.waiting_manual = false;
@@ -1003,7 +993,7 @@ impl AgentManager {
             entry.info.created_paths.clear();
         }
         entry.pending_prompt = prompt.clone();
-        entry.updates.send_replace(entry.info.clone());
+        entry.updates.send_replace(());
         let created = !entry.ready;
         let info = entry.info.clone();
         drop(agents);
@@ -1012,7 +1002,7 @@ impl AgentManager {
                 entry.info.state = AgentState::Failed;
                 entry.info.error = Some(error.to_string());
                 entry.pending_prompt.clear();
-                entry.updates.send_replace(entry.info.clone());
+                entry.updates.send_replace(());
             }
             return Err(error);
         }
@@ -1043,7 +1033,7 @@ impl AgentManager {
             }
             lease.state = AgentVmState::Cleaning;
             let vm_id = lease.id.clone();
-            entry.updates.send_replace(entry.info.clone());
+            entry.updates.send_replace(());
             vm_id
         };
         let result = match self.inner.vm.get() {
@@ -1061,7 +1051,7 @@ impl AgentManager {
             } else {
                 AgentVmState::CleanupFailed
             };
-            entry.updates.send_replace(entry.info.clone());
+            entry.updates.send_replace(());
         }
     }
 
@@ -1075,12 +1065,11 @@ impl AgentManager {
             if tasks.closed {
                 return Err(AgentError::ShuttingDown);
             }
-            entry.epoch += 1; // invalidates any pending backend completion
-            entry.info.epoch = entry.epoch;
+            entry.info.epoch += 1; // invalidates any pending backend completion
             entry.info.state = AgentState::Cancelled;
             entry.ready = false;
             entry.pending_prompt.clear();
-            entry.updates.send_replace(entry.info.clone());
+            entry.updates.send_replace(());
             let info = entry.info.clone();
             let manager = self.clone();
             let id = id.to_owned();
@@ -1175,25 +1164,29 @@ impl AgentManager {
             // signalled to stop: otherwise two sends can race on one tab.
             entry.completion_claimed = true;
             entry.info.error = None;
-            entry.info.result = Some(AgentOutput {
+            let output = AgentOutput {
                 raw_response: result.to_owned(),
                 untrusted: true,
                 applied_to_workspace: entry.info.patches_applied > 0
                     || entry.info.files_created > 0,
-            });
+            };
             entry.pending_prompt.clear();
             entry.completion_code.clear();
             let manager = self.clone();
             let id = id.to_owned();
             tasks.spawn_cleanup(async move {
                 let _patch_guard = patch_guard;
-                manager.finish_claimed(&id).await
+                manager.finish_claimed(&id, output).await
             })
         };
         receipt.await.map_err(|_| AgentError::Backend)?
     }
 
-    async fn finish_claimed(&self, id: &str) -> AgentResult<AgentCompletionAck> {
+    async fn finish_claimed(
+        &self,
+        id: &str,
+        output: AgentOutput,
+    ) -> AgentResult<AgentCompletionAck> {
         self.inner.backend.complete(id).await;
         let mut agents = self.inner.entries.lock().await;
         let entry = agents.get_mut(id).ok_or(AgentError::CompletionDenied)?;
@@ -1201,9 +1194,10 @@ impl AgentManager {
             return Err(AgentError::Cancelled);
         }
         entry.completion_claimed = false;
+        entry.info.result = Some(output);
         entry.info.state = AgentState::Completed;
         entry.completed_seq = self.inner.next_completed_seq.fetch_add(1, Ordering::AcqRel);
-        entry.updates.send_replace(entry.info.clone());
+        entry.updates.send_replace(());
         let ack = AgentCompletionAck {
             id: entry.info.id.clone(),
             state: AgentState::Completed,

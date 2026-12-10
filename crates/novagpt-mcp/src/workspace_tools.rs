@@ -424,7 +424,9 @@ impl NovaMcp {
         .await
     }
 
-    #[tool(description = "Search for literal text in safe workspace files")]
+    #[tool(
+        description = "Search literal text in safe workspace files, respecting .gitignore and .ignore"
+    )]
     async fn search(&self, Parameters(args): Parameters<SearchArgs>) -> CallToolResult {
         let scope = self.workspace_scope(args.workspace_id.as_deref());
         let state = self.workspaces.clone();

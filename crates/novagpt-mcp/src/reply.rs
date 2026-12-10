@@ -57,6 +57,13 @@ pub(super) fn tool_reply<T: Serialize>(result: NovaResult<T>) -> CallToolResult 
                     "serialization_failure",
                 );
             };
+            // MCP structuredContent is an object. Normalize at the single
+            // protocol boundary rather than relying on SDK/version fallbacks.
+            let value = match value {
+                serde_json::Value::Object(_) => value,
+                serde_json::Value::Array(_) => serde_json::json!({"items": value}),
+                _ => serde_json::json!({"value": value}),
+            };
             let Ok(text) = serde_json::to_string_pretty(&value) else {
                 return error_reply(
                     "Unable to serialize response".into(),
@@ -100,6 +107,33 @@ where
 #[cfg(test)]
 mod error_code_tests {
     use super::*;
+
+    #[test]
+    fn success_has_one_object_shape_in_text_and_structured_content() {
+        for (result, expected) in [
+            (
+                tool_reply(Ok(vec![1, 2])),
+                serde_json::json!({"items": [1, 2]}),
+            ),
+            (
+                tool_reply(Ok(Vec::<u8>::new())),
+                serde_json::json!({"items": []}),
+            ),
+            (tool_reply(Ok(())), serde_json::json!({"value": null})),
+            (
+                tool_reply(Ok(serde_json::json!({"already": "object"}))),
+                serde_json::json!({"already": "object"}),
+            ),
+        ] {
+            assert_eq!(result.is_error, Some(false));
+            assert_eq!(result.structured_content.as_ref(), Some(&expected));
+            let text = result.content[0].as_text().unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&text.text).unwrap(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn serialization_failure_is_an_error_without_internal_details() {

@@ -1,4 +1,5 @@
 //! Opt-in disposable VM management. Never touches other application VM state.
+mod artifact_store;
 mod cloud_seed;
 mod guest_ops;
 mod hyperv_forks;
@@ -512,48 +513,16 @@ impl VmManager {
         if self.inner.backend == VmBackend::Qemu {
             validate_qcow2_base(&source)?;
         }
-        let dir = self.inner.root.join("images").join(name);
-        fs::create_dir(&dir)?; // never replace an approved image silently
-        let target = dir.join(format!("base.{}", self.inner.backend.disk_ext()));
-        let mut from = fs::File::open(source)?;
-        let mut to = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&target)?;
-        let mut hasher = Sha256::new();
-        let mut bytes = 0u64;
-        let mut chunk = [0u8; 64 * 1024];
-        loop {
-            let read = from.read(&mut chunk)?;
-            if read == 0 {
-                break;
-            }
-            to.write_all(&chunk[..read])?;
-            hasher.update(&chunk[..read]);
-            bytes += read as u64;
-        }
-        to.sync_all()?;
-        if bytes == 0 {
-            return Err(VmError::InvalidData);
-        }
-        if self.inner.backend == VmBackend::Qemu {
-            validate_qcow2_base(&target)?;
-            let mut permissions = fs::metadata(&target)?.permissions();
-            permissions.set_readonly(true);
-            fs::set_permissions(&target, permissions)?;
-        }
-        let image = VmImage {
-            name: name.to_owned(),
-            backend: self.inner.backend,
-            sha256: hex::encode(hasher.finalize()),
-            bytes,
-            default_cpus: cpus,
-            default_memory_mb: memory_mb,
-            human_approved: true,
+        let stage = artifact_store::ArtifactStage::image(self.root(), name, self.backend())?;
+        let hash = stage.copy_from(&source, u64::MAX)?;
+        stage.publish_image(
+            name.to_owned(),
+            self.backend(),
             boot_profile,
-        };
-        write_json_new(&dir.join("manifest.json"), &image)?;
-        Ok(image)
+            cpus,
+            memory_mb,
+            hash,
+        )
     }
 
     pub async fn create(&self, req: VmCreate) -> VmResult<VmStatus> {

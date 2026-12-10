@@ -151,60 +151,32 @@ impl VmManager {
         {
             return Err(VmError::NotFound);
         }
-        let images = self.root().join("images");
-        if fs::canonicalize(&images)? != images {
-            return Err(VmError::NotOwned);
+        let stage =
+            crate::artifact_store::ArtifactStage::image(self.root(), image_name, VmBackend::Qemu)?;
+        let args = vec![
+            "convert".into(),
+            "-f".into(),
+            "qcow2".into(),
+            "-l".into(),
+            snapshot.to_owned(),
+            "-O".into(),
+            "qcow2".into(),
+            disk.display().to_string(),
+            stage.disk.display().to_string(),
+        ];
+        let answer = run_command("qemu-img", &args, Duration::from_secs(900)).await?;
+        if !answer.status.success() {
+            return Err(VmError::CommandFailed);
         }
-        let dir = images.join(image_name);
-        fs::create_dir(&dir)?;
-        let dest = dir.join("base.qcow2");
-        let result = async {
-            let args = vec![
-                "convert".into(),
-                "-f".into(),
-                "qcow2".into(),
-                "-l".into(),
-                snapshot.to_owned(),
-                "-O".into(),
-                "qcow2".into(),
-                disk.display().to_string(),
-                dest.display().to_string(),
-            ];
-            let answer = run_command("qemu-img", &args, Duration::from_secs(900)).await?;
-            if !answer.status.success() {
-                return Err(VmError::CommandFailed);
-            }
-            crate::validate_qcow2_base(&dest)?;
-            let metadata = dest.symlink_metadata()?;
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
-                return Err(VmError::NotOwned);
-            }
-            let hash_path = dest.clone();
-            let hash = tokio::task::spawn_blocking(move || crate::sha256_file(&hash_path))
-                .await
-                .map_err(|_| VmError::InvalidData)??;
-            let image = crate::VmImage {
-                name: image_name.to_owned(),
-                backend: VmBackend::Qemu,
-                sha256: hash,
-                bytes: metadata.len(),
-                default_cpus: instance.cpus,
-                default_memory_mb: instance.memory_mb,
-                human_approved: true,
-                boot_profile: VmBootProfile::Legacy,
-            };
-            let mut perms = metadata.permissions();
-            perms.set_readonly(true);
-            fs::set_permissions(&dest, perms)?;
-            crate::write_json_new(&dir.join("manifest.json"), &image)?;
-            Ok(image)
-        }
-        .await;
-        if result.is_err() && !dir.join("manifest.json").exists() {
-            let _ = fs::remove_file(dest);
-            let _ = fs::remove_dir(dir);
-        }
-        result
+        let hash = stage.digest().await?;
+        stage.publish_image(
+            image_name.to_owned(),
+            VmBackend::Qemu,
+            VmBootProfile::Legacy,
+            instance.cpus,
+            instance.memory_mb,
+            hash,
+        )
     }
 
     async fn snapshot_target(&self, id: &str) -> VmResult<(PathBuf, VmBootProfile)> {

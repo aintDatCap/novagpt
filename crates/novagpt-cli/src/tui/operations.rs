@@ -158,16 +158,6 @@ impl Controller {
                     let _ = tx.send(OperationEvent::CopyFinished(result));
                 });
             }
-            Effect::LoadNovaSource(source) => {
-                let tx = self.tx.clone();
-                self.runtime.spawn_blocking(move || {
-                    let result = settings::discover_novagpt_workspace(&source).map_err(|_| {
-                        "Unable to import folder: check the path and .novagpt/config.json."
-                            .to_string()
-                    });
-                    let _ = tx.send(OperationEvent::NovaSourceLoaded(result));
-                });
-            }
             Effect::ShowSubagentChrome => {
                 // Borrow only a cloned handle: no lock is held during Chrome I/O.
                 let browser = self

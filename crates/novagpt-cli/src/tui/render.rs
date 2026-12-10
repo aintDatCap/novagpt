@@ -1,6 +1,6 @@
 //! Stateless Ratatui widgets and responsive layout (Ratatui 0.29).
 use super::model::{
-    App, AuthState, Confirm, Field, Level, Modal, ServerState, command_label, config_label,
+    App, AuthState, Confirm, Field, Level, Modal, ServerState, Setting, command_label, config_label,
 };
 use crate::i18n::{Language, LanguageChoice, Messages};
 use ratatui::{
@@ -113,25 +113,25 @@ fn title_line(app: &App, width: u16) -> Line<'static> {
         ),
     ])
 }
-fn config_value(app: &App, index: usize) -> String {
+fn config_value(app: &App, index: Setting) -> String {
     let lang = app.language();
     match index {
-        0 => format!(
+        Setting::Port => format!(
             "{}{}",
             app.draft.port,
             dirty_mark(app.draft.port != app.persisted.port)
         ),
-        1 => format!(
+        Setting::VmEnabled => format!(
             "{}{}",
             on(app.draft.vm_enabled, lang),
             dirty_mark(app.draft.vm_enabled != app.persisted.vm_enabled)
         ),
-        2 => format!(
+        Setting::BrowserEnabled => format!(
             "{}{}",
             on(app.draft.browser_enabled, lang),
             dirty_mark(app.draft.browser_enabled != app.persisted.browser_enabled)
         ),
-        3 => format!(
+        Setting::Chrome => format!(
             "{}{}",
             app.draft
                 .chrome_executable
@@ -141,7 +141,7 @@ fn config_value(app: &App, index: usize) -> String {
                     .to_string()),
             dirty_mark(app.draft.chrome_executable != app.persisted.chrome_executable)
         ),
-        4 | 5 => format!(
+        Setting::AddRoot | Setting::RemoveRoot => format!(
             "{} {}{}",
             app.draft.allowed_roots.len(),
             if app.language() == crate::i18n::Language::English {
@@ -155,18 +155,7 @@ fn config_value(app: &App, index: usize) -> String {
             },
             dirty_mark(app.draft.allowed_roots != app.persisted.allowed_roots)
         ),
-        6 => app
-            .profiles
-            .get(app.profile)
-            .map_or(Messages::none(lang).into(), |p| p.root_label.clone()),
-        7 => app
-            .profiles
-            .get(app.profile)
-            .and_then(|p| p.port)
-            .map_or(Messages::unavailable(lang).into(), |p| {
-                Messages::http_port_approval(lang, p)
-            }),
-        8 => {
+        Setting::Save => {
             if app.busy {
                 Messages::in_progress(lang).into()
             } else if app.dirty() {
@@ -175,18 +164,18 @@ fn config_value(app: &App, index: usize) -> String {
                 Messages::current_values(lang).into()
             }
         }
-        9 => Messages::restore_last_save(lang).into(),
-        10 => match app.auth_state {
+        Setting::Discard => Messages::restore_last_save(lang).into(),
+        Setting::HttpToken => match app.auth_state {
             AuthState::NotVerified => Messages::not_verified(lang).into(),
             AuthState::Ready => Messages::ready(lang).into(),
             AuthState::Error => Messages::error(lang).into(),
         },
-        11 => format!(
+        Setting::NgrokEnabled => format!(
             "{}{}",
             on(app.draft.ngrok_enabled, lang),
             dirty_mark(app.draft.ngrok_enabled != app.persisted.ngrok_enabled)
         ),
-        12 => format!(
+        Setting::NgrokDomain => format!(
             "{}{}",
             app.draft
                 .ngrok_domain
@@ -194,13 +183,13 @@ fn config_value(app: &App, index: usize) -> String {
                 .unwrap_or(Messages::not_set(lang)),
             dirty_mark(app.draft.ngrok_domain != app.persisted.ngrok_domain)
         ),
-        13 => Messages::choose_source_folder(lang).into(),
-        16 => format!(
+
+        Setting::AutoStart => format!(
             "{}{}",
             on(app.draft.auto_start_mcp, lang),
             dirty_mark(app.draft.auto_start_mcp != app.persisted.auto_start_mcp)
         ),
-        15 => match app.draft.language {
+        Setting::Language => match app.draft.language {
             LanguageChoice::English => "English".into(),
             crate::i18n::LanguageChoice::Italian => Messages::language_italian(lang).into(),
             LanguageChoice::Auto => Messages::auto_language(
@@ -212,12 +201,12 @@ fn config_value(app: &App, index: usize) -> String {
                 },
             ),
         },
-        18 => format!(
+        Setting::UsageProfiler => format!(
             "{}{}",
             on(app.draft.usage_profiler_enabled, lang),
             dirty_mark(app.draft.usage_profiler_enabled != app.persisted.usage_profiler_enabled)
         ),
-        19 => format!(
+        Setting::VmHome => format!(
             "{}{}",
             app.draft
                 .vm_directory()
@@ -225,7 +214,7 @@ fn config_value(app: &App, index: usize) -> String {
                 .unwrap_or_else(|_| Messages::not_set(lang).into()),
             dirty_mark(app.draft.vm_home != app.persisted.vm_home)
         ),
-        17 => format!(
+        Setting::ProjectUrl => format!(
             "{}{}",
             app.draft
                 .chatgpt_project_url
@@ -233,7 +222,6 @@ fn config_value(app: &App, index: usize) -> String {
                 .unwrap_or(Messages::not_set(lang)),
             dirty_mark(app.draft.chatgpt_project_url != app.persisted.chatgpt_project_url)
         ),
-        _ => Messages::setup_step(lang, app.step.min(3) + 1),
     }
 }
 fn selected_list(
@@ -720,26 +708,27 @@ fn usage(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
 }
 
-fn config_help(index: usize, lang: Language) -> &'static str {
+fn config_help(index: Setting, lang: Language) -> &'static str {
     match index {
-        0 => Messages::port_on_which_novagpt_exposes_mcp_locally(lang),
-        1 => Messages::enable_optional_vm_features_requires_a_server(lang),
-        2 => Messages::prepare_novagpt_s_dedicated_browser_chatgpt_login(lang),
-        3 => Messages::leave_blank_to_detect_chrome_automatically(lang),
-        4 | 5 => Messages::authorized_directories_help(lang),
-        6 | 7 => Messages::import_connection_help(lang),
-        8 => Messages::save_local_changes_some_settings_require_restarting(lang),
-        9 => Messages::discard_all_unsaved_changes(lang),
-        10 => Messages::verify_or_generate_the_http_token_without(lang),
-        11 => Messages::start_ngrok_with_mcp_when_this_setting(lang),
-        12 => Messages::optional_ngrok_hostname_do_not_enter_complete(lang),
-        13 => Messages::import_novagpt_help(lang),
-        15 => Messages::choose_english_italian_or_automatic_system_language(lang),
-        16 => Messages::auto_start_mcp_help(lang),
-        17 => Messages::chatgpt_project_url_help(lang),
-        18 => Messages::usage_profiler_help(lang),
-        19 => Messages::vm_home_help(lang),
-        _ => Messages::next_setup_help(lang),
+        Setting::Port => Messages::port_on_which_novagpt_exposes_mcp_locally(lang),
+        Setting::VmEnabled => Messages::enable_optional_vm_features_requires_a_server(lang),
+        Setting::BrowserEnabled => {
+            Messages::prepare_novagpt_s_dedicated_browser_chatgpt_login(lang)
+        }
+        Setting::Chrome => Messages::leave_blank_to_detect_chrome_automatically(lang),
+        Setting::AddRoot | Setting::RemoveRoot => Messages::authorized_directories_help(lang),
+
+        Setting::Save => Messages::save_local_changes_some_settings_require_restarting(lang),
+        Setting::Discard => Messages::discard_all_unsaved_changes(lang),
+        Setting::HttpToken => Messages::verify_or_generate_the_http_token_without(lang),
+        Setting::NgrokEnabled => Messages::start_ngrok_with_mcp_when_this_setting(lang),
+        Setting::NgrokDomain => Messages::optional_ngrok_hostname_do_not_enter_complete(lang),
+
+        Setting::Language => Messages::choose_english_italian_or_automatic_system_language(lang),
+        Setting::AutoStart => Messages::auto_start_mcp_help(lang),
+        Setting::ProjectUrl => Messages::chatgpt_project_url_help(lang),
+        Setting::UsageProfiler => Messages::usage_profiler_help(lang),
+        Setting::VmHome => Messages::vm_home_help(lang),
     }
 }
 fn config(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -754,13 +743,7 @@ fn config(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .constraints([Constraint::Length(top_h), Constraint::Min(2)])
         .split(area);
     if app.setup && top_h > 0 {
-        let prompt = match app.step {
-            0 => Messages::setup_workspace(lang),
-            1 => Messages::setup_2_4_settings_enter_edit(lang),
-            2 => Messages::setup_optional_import(lang),
-            3 => Messages::setup_4_4_confirm_and_save(lang),
-            _ => Messages::setup_complete(lang),
-        };
+        let prompt = Messages::setup_settings(lang);
         frame.render_widget(
             Paragraph::new(prompt).style(Style::default().fg(ACCENT)),
             sections[0],
@@ -783,14 +766,19 @@ fn config(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let mut section = "";
     for &i in app.config_order() {
         let group = match i {
-            15 | 18 => Messages::settings_general(lang),
-            0 | 16 | 11 | 12 | 10 => Messages::settings_connection(lang),
-            2 | 3 | 17 => Messages::settings_browser_heading(lang),
-            1 | 19 => Messages::virtual_machines(lang),
-            4 | 5 => Messages::authorized_directories(lang),
-            6 | 7 | 13 => Messages::import(lang),
-            8 | 9 => Messages::apply_changes(lang),
-            _ => Messages::guided_setup(lang),
+            Setting::Language | Setting::UsageProfiler => Messages::settings_general(lang),
+            Setting::Port
+            | Setting::AutoStart
+            | Setting::NgrokEnabled
+            | Setting::NgrokDomain
+            | Setting::HttpToken => Messages::settings_connection(lang),
+            Setting::BrowserEnabled | Setting::Chrome | Setting::ProjectUrl => {
+                Messages::settings_browser_heading(lang)
+            }
+            Setting::VmEnabled | Setting::VmHome => Messages::virtual_machines(lang),
+            Setting::AddRoot | Setting::RemoveRoot => Messages::authorized_directories(lang),
+
+            Setting::Save | Setting::Discard => Messages::apply_changes(lang),
         };
         if section != group {
             if !rows.is_empty() {
@@ -806,8 +794,9 @@ fn config(frame: &mut Frame<'_>, app: &App, area: Rect) {
             selected_row = rows.len();
         }
         let value = config_value(app, i);
-        let invalid =
-            (i == 2 || i == 3) && app.draft.browser_enabled && app.chrome_valid == Some(false);
+        let invalid = matches!(i, Setting::BrowserEnabled | Setting::Chrome)
+            && app.draft.browser_enabled
+            && app.chrome_valid == Some(false);
         let available = split[0].width.saturating_sub(5) as usize;
         let label_width = if available >= 70 {
             35
@@ -933,7 +922,7 @@ fn modal(frame: &mut Frame<'_>, app: &App) {
                 Field::Chrome => Messages::chrome_path(lang),
                 Field::Root => Messages::add_authorized_directory(lang),
                 Field::NgrokDomain => Messages::ngrok_domain_hostname(lang),
-                Field::NovaSource => Messages::edit_novagpt_source_path(lang),
+
                 Field::ProjectUrl => Messages::chatgpt_project_url(lang),
                 Field::VmHome => Messages::vm_home_path(lang),
             };
@@ -999,47 +988,13 @@ fn modal(frame: &mut Frame<'_>, app: &App) {
                 .join("\n"),
             Messages::select_enter_confirm_esc_cancel(lang).into(),
         ),
-        Modal::ImportPreview => {
-            let selected = app.profiles.get(app.profile);
-            let body = selected.map_or_else(
-                || Messages::no_profiles_available(lang).to_owned(),
-                |p| {
-                    format!(
-                        "{} {}\n{} {}\n{} {}\n{} {} -> {}\n{} {}\n{} {}\n\n{}\n{}",
-                        Messages::source(lang),
-                        p.origin.display(),
-                        Messages::profile(lang),
-                        p.source,
-                        Messages::profile_workspace(lang),
-                        p.root_label,
-                        Messages::connector_http_port(lang),
-                        app.draft.port,
-                        p.port.map_or_else(
-                            || Messages::unavailable_2(lang).to_owned(),
-                            |port| port.to_string()
-                        ),
-                        Messages::source_tunnel(lang),
-                        p.tunnel.as_deref().unwrap_or("—"),
-                        Messages::importable_ngrok_hostname(lang),
-                        p.ngrok_domain.as_deref().unwrap_or("—"),
-                        Messages::only_port_ngrok_tunnel_and_valid_hostname(lang),
-                        Messages::no_changes_until_you_confirm_and_save(lang),
-                    )
-                },
-            );
-            (
-                Messages::import_preview(lang).into(),
-                body,
-                Messages::enter_to_confirm_esc_cancel(lang).into(),
-            )
-        }
         Modal::Confirm(action) => {
             let message = match action {
                 Confirm::Save if app.setup => {
                     Messages::save_novagpt_settings_and_install_the_local(lang)
                 }
-                Confirm::Save => Messages::save_settings_in_novagpt_config_json(lang),
-                Confirm::Import => Messages::confirm_import_port(lang),
+                Confirm::Save => Messages::save_private_settings(lang),
+
                 Confirm::InstallNgrok => Messages::install_ngrok_confirm(lang),
                 Confirm::RemoveRoot => {
                     Messages::revoke_this_authorized_directory_from_the_draft(lang)

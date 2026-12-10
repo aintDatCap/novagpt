@@ -125,7 +125,7 @@ impl AgentManager {
                     entry.info.patched_paths.push(path.clone());
                 }
             }
-            entry.updates.send_replace(entry.info.clone());
+            entry.updates.send_replace(());
             Ok(AgentPatchReceipt {
                 id,
                 workspace_id,
@@ -189,7 +189,7 @@ impl AgentManager {
             if !entry.info.created_paths.contains(&receipt.path) {
                 entry.info.created_paths.push(receipt.path.clone());
             }
-            entry.updates.send_replace(entry.info.clone());
+            entry.updates.send_replace(());
             Ok(AgentCreateReceipt {
                 id,
                 workspace_id,

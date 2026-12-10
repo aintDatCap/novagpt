@@ -1,6 +1,6 @@
 # NovaGPT terminal interface
 
-NovaGPT's interactive terminal interface (TUI) has five pages: **Overview**, **Activity**, **Settings**, **Usage** and **VMs**. Open it with `novagpt`, or run `novagpt --setup` for guided first-time configuration. Use `--root /absolute/path/to/project` to select a different workspace.
+NovaGPT's interactive terminal interface (TUI) has five pages: **Overview**, **Activity**, **Settings**, **Usage** and **VMs**. Open it with `novagpt`, or run `novagpt --setup` for first-time configuration in the same Settings editor. Use `--root /absolute/path/to/project` to select a different workspace.
 
 ## Navigation
 
@@ -51,11 +51,13 @@ Settings are shared across the current operating-system user, regardless of the 
 - **Browser and virtual machines:** Disabled by default; enable only when needed. The default VM store is `$XDG_STATE_HOME/NovaGPT/vm-store` (or `~/.local/state/NovaGPT/vm-store`) on Linux and `%LOCALAPPDATA%\\NovaGPT\\vm-store` on Windows. Set a custom absolute path in Settings or use `novagpt vm-set-home --path PATH`; clear the setting to return to the default. `--vm-home PATH` overrides the saved path for a single invocation. Existing stores are never migrated automatically.
 - **ChatGPT subagent project URL:** Optional override, such as `https://chatgpt.com/g/g-p-abc123/project`. Leave it blank for the default: NovaGPT searches for or creates the project **NovaGPT - subagents** in the visible, authenticated Chrome session on the first new subagent chat and reuses it afterward. If project setup cannot be verified, NovaGPT blocks the new worker without sending its prompt; complete any required login or verification manually. Existing chats are not moved, and deleting the project is always a user action in ChatGPT. A supplied URL is never auto-created; the first prompt must remain in that selected project.
 - **Authorized directories:** Add or remove existing directories explicitly.
-- **Import NovaGPT workspace settings:** Preview and import selected connection preferences from another NovaGPT workspace configuration, with confirmation. Secrets and workspace permissions are not imported.
+- **Discard changes:** Restore the last saved settings in both regular mode and setup.
+
+The former `--novagpt-source` option and workspace settings importer are removed. Enter the desired port and ngrok preferences in Settings; older workspace-local files are not read, modified or deleted.
 
 For compatibility with settings written by a newer NovaGPT release, unknown `config.json` fields are preserved when loading and saving. Known fields and the configuration version are still validated. An older binary released before this behavior was implemented may still fail to load newer settings; update that binary rather than deleting configuration fields.
 
-Changes remain in a draft until saved with `s`. During guided setup, pressing **s** immediately opens the save confirmation, even before the review step; **Enter** accepts this non-destructive save (or select **No** to cancel). Other sensitive confirmations, including installing ngrok, still default to **No**. Enabling Automatic ngrok and/or Start MCP automatically never starts either service during setup and does not prevent saving. If saving fails, the reason appears in a dialog without changing the saved settings. Most changes that affect the running server require stopping and restarting MCP; changing the TUI language or auto-start setting does not alter the already-running server.
+Changes remain in a draft until saved with `s`. During setup, pressing **s** opens the save and launcher-install confirmation directly; **Enter** accepts this non-destructive save (or select **No** to cancel). Other sensitive confirmations, including installing ngrok, still default to **No**. Enabling Automatic ngrok and/or Start MCP automatically never starts either service during setup and does not prevent saving. If saving fails, the reason appears in a dialog without changing the saved settings. Most changes that affect the running server require stopping and restarting MCP; changing the TUI language or auto-start setting does not alter the already-running server.
 
 ## Activity and diagnostics
 

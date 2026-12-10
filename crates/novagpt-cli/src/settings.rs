@@ -253,84 +253,9 @@ impl LocalSettings {
         save_to(self, &global_dir()?)
     }
 }
-#[derive(Clone, Debug)]
-pub struct ImportProfile {
-    pub source: &'static str,
-    pub origin: PathBuf,
-    pub root_label: String,
-    pub port: Option<u16>,
-    pub tunnel: Option<String>,
-    pub ngrok_domain: Option<String>,
-}
-/// Read public settings from another NovaGPT workspace without loading its
-/// token, permissions, browser or VM state. The source must be a real directory.
-pub fn discover_novagpt_workspace(source: &Path) -> io::Result<ImportProfile> {
-    if !source.is_absolute() {
-        return Err(invalid("source workspace must be an absolute path"));
-    }
-    real_dir(source)?;
-    let source = fs::canonicalize(source)?;
-    real_dir(&source)?;
-    let config_dir = local_dir(&source);
-    real_dir(&config_dir)?;
-    let origin = local_dir(&source).join("config.json");
-    let settings: LocalSettings = serde_json::from_slice(&read_limited(&origin)?)?;
-    // The imported connection values are independently validated; other fields
-    // are parsed solely for schema compatibility and are never copied.
-    if settings.version != 1
-        || settings.port == 0
-        || settings
-            .ngrok_domain
-            .as_deref()
-            .is_some_and(|domain| !crate::tunnel::valid_domain(domain))
-    {
-        return Err(invalid("unsupported NovaGPT source connection settings"));
-    }
-    Ok(ImportProfile {
-        source: "NovaGPT",
-        origin,
-        root_label: source.display().to_string(),
-        port: Some(settings.port),
-        tunnel: Some(
-            if settings.ngrok_enabled {
-                "ngrok"
-            } else {
-                "none"
-            }
-            .into(),
-        ),
-        ngrok_domain: if settings.ngrok_enabled {
-            settings.ngrok_domain
-        } else {
-            None
-        },
-    })
-}
-
-/// Never imports secrets, ngrok configuration file contents, granted roots,
-/// private browser profiles, or VM state. Called only after TUI confirmation.
-pub fn import_supported(settings: &mut LocalSettings, profile: &ImportProfile) {
-    if let Some(port) = profile.port {
-        settings.port = port;
-    }
-    if let Some(ref tunnel) = profile.tunnel {
-        if tunnel == "ngrok" {
-            settings.ngrok_enabled = true;
-            settings.ngrok_domain = profile.ngrok_domain.clone();
-        } else {
-            settings.ngrok_enabled = false;
-            settings.ngrok_domain = None;
-        }
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn save_legacy_fixture(cfg: &LocalSettings, root: &Path) {
-        let dir = local_dir(root);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("config.json"), serde_json::to_vec(cfg).unwrap()).unwrap();
-    }
     #[test]
     fn legacy_settings_do_not_implicitly_start_an_http_server() {
         let config: LocalSettings =
@@ -401,6 +326,8 @@ mod tests {
         }
         let mut cfg = LocalSettings {
             port: 9988,
+            ngrok_enabled: true,
+            ngrok_domain: None,
             ..LocalSettings::default()
         };
         save_to(&cfg, dir.path()).unwrap();
@@ -464,61 +391,6 @@ mod tests {
             .expect_err("shared config directory must be rejected");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(!config_dir.path().join("config.json").exists());
-    }
-
-    #[test]
-    fn imports_only_connection_settings_from_other_novagpt_directory() {
-        let source = tempfile::tempdir().expect("source");
-        let destination = tempfile::tempdir().expect("destination");
-        let source_cfg = LocalSettings {
-            port: 9431,
-            ngrok_enabled: true,
-            ngrok_domain: Some("imported.ngrok-free.dev".into()),
-            vm_enabled: true,
-            allowed_roots: vec![source.path().to_path_buf()],
-            ..LocalSettings::default()
-        };
-        save_legacy_fixture(&source_cfg, source.path());
-        let profile = discover_novagpt_workspace(source.path()).expect("discover");
-        assert_eq!(profile.source, "NovaGPT");
-        assert_eq!(profile.port, Some(9431));
-        let mut imported = LocalSettings::default();
-        import_supported(&mut imported, &profile);
-        assert_eq!(imported.port, 9431);
-        assert!(imported.ngrok_enabled);
-        assert_eq!(
-            imported.ngrok_domain.as_deref(),
-            Some("imported.ngrok-free.dev")
-        );
-        assert!(!imported.vm_enabled);
-        assert!(imported.allowed_roots.is_empty());
-        assert!(
-            !destination.path().join(".novagpt/config.json").exists(),
-            "import must only modify draft"
-        );
-        assert!(discover_novagpt_workspace(destination.path()).is_err());
-    }
-    #[test]
-    fn dynamic_ngrok_preference_roundtrips_without_a_static_hostname() {
-        let source = tempfile::tempdir().expect("source");
-
-        let source_config = LocalSettings {
-            port: 9300,
-            ngrok_enabled: true,
-            ngrok_domain: None,
-            ..LocalSettings::default()
-        };
-        save_legacy_fixture(&source_config, source.path());
-        let profile = discover_novagpt_workspace(source.path()).expect("profile");
-        let mut destination = LocalSettings {
-            ngrok_enabled: false,
-            ngrok_domain: Some("old.ngrok-free.dev".into()),
-            ..LocalSettings::default()
-        };
-        import_supported(&mut destination, &profile);
-        assert!(destination.ngrok_enabled);
-        assert_eq!(destination.ngrok_domain, None);
-        assert_eq!(destination.port, 9300);
     }
 
     #[test]

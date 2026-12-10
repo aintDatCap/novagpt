@@ -2,15 +2,10 @@
 //! MCP clients refer only to stable approved names, never host ISO paths.
 use crate::{
     VmBackend, VmBootProfile, VmError, VmImage, VmManager, VmResult, resources, run_command,
-    sha256_file, valid_name, validate_image_name, write_json_new,
+    sha256_file, valid_name, validate_image_name,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    io::{Read, Write},
-    path::Path,
-    time::Duration,
-};
+use std::{fs, path::Path, time::Duration};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,42 +40,16 @@ impl VmManager {
         {
             return Err(VmError::InvalidData);
         }
-        let dir = self.root().join("isos").join(name);
-        fs::create_dir(&dir)?;
-        let target = dir.join("installer.iso");
-        let import = (|| {
-            let mut input = fs::File::open(source)?;
-            let mut output = fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&target)?;
-            let mut chunk = [0u8; 64 * 1024];
-            loop {
-                let read = input.read(&mut chunk)?;
-                if read == 0 {
-                    break;
-                }
-                output.write_all(&chunk[..read])?;
-            }
-            output.sync_all()?;
-            let hash = sha256_file(&target)?;
-            let record = VmIso {
-                name: name.to_owned(),
-                sha256: hash,
-                bytes: meta.len(),
-                human_approved: true,
-            };
-            let mut perms = fs::metadata(&target)?.permissions();
-            perms.set_readonly(true);
-            fs::set_permissions(&target, perms)?;
-            write_json_new(&dir.join("manifest.json"), &record)?;
-            Ok(record)
-        })();
-        if import.is_err() && dir.join("manifest.json").symlink_metadata().is_err() {
-            let _ = fs::remove_file(&target);
-            let _ = fs::remove_dir(&dir);
-        }
-        import
+        let stage = crate::artifact_store::ArtifactStage::iso(self.root(), name)?;
+        let hash = stage.copy_from(&source, 32 * 1024 * 1024 * 1024)?;
+        let record = VmIso {
+            name: name.to_owned(),
+            sha256: hash,
+            bytes: stage.metadata()?.len(),
+            human_approved: true,
+        };
+        stage.publish(&record)?;
+        Ok(record)
     }
 
     pub fn isos(&self) -> VmResult<VmIsoList> {

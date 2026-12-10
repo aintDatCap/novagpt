@@ -34,7 +34,7 @@ Use this checklist for every tool, even an apparently trivial read-only one:
 1. **Define the NovaGPT tool contract:** specify public tool name, schema, limits, errors, metadata and positive/negative fixtures.
 2. **Choose a domain operation** in `novagpt-core`; define request/response types and typed errors. Keep `rmcp` and HTTP out of its public API.
 3. **Add one thin `rmcp` registration** in the appropriate capability module, using the existing handler/router pattern; use `serde`/`schemars` and the official SDK. The tool's public name, visible description, JSON input schema and `structuredContent` are versioned contracts.
-4. **Map both outcomes:** success has bounded `content` and typed `structuredContent`; failure has `isError` and a safe, stable error structure. Distinguish tool errors from protocol-level malformed JSON-RPC. Never echo secrets or verbose host diagnostics.
+4. **Map both outcomes:** success has bounded `content` and object-shaped `structuredContent` with identical JSON (array results use `items`, scalar/null results use `value`); failure has `isError` and a safe, stable error structure. Distinguish tool errors from protocol-level malformed JSON-RPC. Never echo secrets or verbose host diagnostics.
 5. **Add a real protocol integration test** analogous to `crates/novagpt-cli/tests/protocol.rs`: initialize, list, invoke success, invoke rejection, assert JSON fields and filesystem postconditions, and avoid relying on invocation of Rust functions alone.
 6. **Test mode exposure** (once mode support exists) and ensure an intentionally disabled tool cannot be called through an alternate dispatch path.
 7. **Update** `docs/CAPABILITIES.md` with actual implementation and integration-test evidence.

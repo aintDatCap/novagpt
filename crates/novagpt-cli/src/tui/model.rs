@@ -1,7 +1,7 @@
 //! UI state and pure keyboard transitions. Effects are executed by operations.rs.
 use crate::i18n::{self, Language};
 use crate::sessions::SessionRecord;
-use crate::settings::{ImportProfile, LocalSettings};
+use crate::settings::LocalSettings;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::{
     collections::VecDeque,
@@ -28,32 +28,64 @@ pub(super) fn command_label(index: usize, lang: Language) -> &'static str {
     }
 }
 
-pub(super) const CONFIG_ORDER: [usize; 20] = [
-    15, 18, 0, 16, 11, 12, 10, 2, 3, 17, 1, 19, 4, 5, 6, 7, 13, 8, 9, 14,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Setting {
+    Port,
+    VmEnabled,
+    BrowserEnabled,
+    Chrome,
+    AddRoot,
+    RemoveRoot,
+    Save,
+    Discard,
+    HttpToken,
+    NgrokEnabled,
+    NgrokDomain,
+    Language,
+    AutoStart,
+    ProjectUrl,
+    UsageProfiler,
+    VmHome,
+}
+
+const CONFIG_ORDER: [Setting; 16] = [
+    Setting::Language,
+    Setting::UsageProfiler,
+    Setting::Port,
+    Setting::AutoStart,
+    Setting::NgrokEnabled,
+    Setting::NgrokDomain,
+    Setting::HttpToken,
+    Setting::BrowserEnabled,
+    Setting::Chrome,
+    Setting::ProjectUrl,
+    Setting::VmEnabled,
+    Setting::VmHome,
+    Setting::AddRoot,
+    Setting::RemoveRoot,
+    Setting::Save,
+    Setting::Discard,
 ];
-pub(super) fn config_label(index: usize, lang: Language) -> &'static str {
+pub(super) fn config_label(index: Setting, lang: Language) -> &'static str {
     match index {
-        0 => i18n::Messages::http_port(lang),
-        1 => i18n::Messages::enable_vm(lang),
-        2 => i18n::Messages::enable_chatgpt_browser(lang),
-        3 => i18n::Messages::chrome_executable(lang),
-        4 => i18n::Messages::add_authorized_directory(lang),
-        5 => i18n::Messages::remove_authorized_directory(lang),
-        6 => i18n::Messages::choose_novagpt_profile(lang),
-        7 => i18n::Messages::import_profile_preview(lang),
-        8 => i18n::Messages::save_settings(lang),
-        9 => i18n::Messages::discard_changes(lang),
-        10 => i18n::Messages::generate_verify_http_token(lang),
-        11 => i18n::Messages::automatic_ngrok_on_off(lang),
-        12 => i18n::Messages::ngrok_hostname(lang),
-        13 => i18n::Messages::import_novagpt_folder(lang),
-        14 => i18n::Messages::next_setup_step(lang),
-        15 => i18n::Messages::settings_language(lang),
-        16 => i18n::Messages::auto_start_mcp(lang),
-        17 => i18n::Messages::chatgpt_project_url(lang),
-        18 => i18n::Messages::usage_profiler(lang),
-        19 => i18n::Messages::vm_home_path(lang),
-        _ => "",
+        Setting::Port => i18n::Messages::http_port(lang),
+        Setting::VmEnabled => i18n::Messages::enable_vm(lang),
+        Setting::BrowserEnabled => i18n::Messages::enable_chatgpt_browser(lang),
+        Setting::Chrome => i18n::Messages::chrome_executable(lang),
+        Setting::AddRoot => i18n::Messages::add_authorized_directory(lang),
+        Setting::RemoveRoot => i18n::Messages::remove_authorized_directory(lang),
+
+        Setting::Save => i18n::Messages::save_settings(lang),
+        Setting::Discard => i18n::Messages::discard_changes(lang),
+        Setting::HttpToken => i18n::Messages::generate_verify_http_token(lang),
+        Setting::NgrokEnabled => i18n::Messages::automatic_ngrok_on_off(lang),
+        Setting::NgrokDomain => i18n::Messages::ngrok_hostname(lang),
+
+        Setting::Language => i18n::Messages::settings_language(lang),
+        Setting::AutoStart => i18n::Messages::auto_start_mcp(lang),
+        Setting::ProjectUrl => i18n::Messages::chatgpt_project_url(lang),
+        Setting::UsageProfiler => i18n::Messages::usage_profiler(lang),
+        Setting::VmHome => i18n::Messages::vm_home_path(lang),
     }
 }
 const LOG_CAP: usize = 250;
@@ -92,14 +124,14 @@ pub(super) enum Field {
     Chrome,
     Root,
     NgrokDomain,
-    NovaSource,
+
     ProjectUrl,
     VmHome,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Confirm {
     Save,
-    Import,
+
     RemoveRoot,
     Discard,
     Stop,
@@ -114,7 +146,7 @@ pub(super) enum Modal {
     Confirm(Confirm),
     Edit(Field),
     Roots,
-    ImportPreview,
+
     SetupResult(String),
     ConnectorUrl(String),
     Sessions,
@@ -134,7 +166,7 @@ pub(super) enum Effect {
     ValidateChrome(PathBuf),
     Save(LocalSettings, bool),
     EnsureToken,
-    LoadNovaSource(PathBuf),
+
     OpenAgentBrowser(LocalSettings),
     ShowSubagentChrome,
     LoadAudit,
@@ -169,7 +201,7 @@ pub(super) enum OperationEvent {
     TokenPresent(String),
     ConnectorUrlReady(Result<String, String>),
     CopyFinished(Result<(), String>),
-    NovaSourceLoaded(Result<ImportProfile, String>),
+
     BrowserLoginFinished(Result<(), BrowserOpenFailure>),
     BrowserShowFinished(Result<(), ()>),
     AuditLoaded(Result<Vec<novagpt_mcp::AuditEvent>, String>),
@@ -188,16 +220,16 @@ pub(super) struct App {
     pub root: PathBuf,
     pub draft: LocalSettings,
     pub persisted: LocalSettings,
-    pub profiles: Vec<ImportProfile>,
+
     pub setup: bool,
-    pub step: usize,
+
     pub tab: usize,
     pub command: usize,
     pub show_advanced: bool,
     pub tunnel_ready: bool,
-    pub config: usize,
+    pub config: Setting,
     pub system_language: Language,
-    pub profile: usize,
+
     pub root_selection: usize,
     pub server: ServerState,
     pub vm_images: Option<usize>,
@@ -224,24 +256,19 @@ pub(super) struct App {
     pub session_selection: usize,
 }
 impl App {
-    pub fn new(
-        root: PathBuf,
-        settings: LocalSettings,
-        setup: bool,
-        profiles: Vec<ImportProfile>,
-    ) -> Self {
+    pub fn new(root: PathBuf, settings: LocalSettings, setup: bool) -> Self {
         let mut app = Self {
             root,
             draft: settings.clone(),
             persisted: settings.clone(),
-            profiles,
+
             setup,
-            step: if setup { 0 } else { 4 },
+
             tab: if setup { 2 } else { 0 },
             command: 0,
             show_advanced: false,
             tunnel_ready: false,
-            config: 0,
+            config: Setting::Port,
             // Unit tests must not depend on the host locale; the real launcher
             // resolves the system language once here.
             system_language: {
@@ -254,7 +281,7 @@ impl App {
                     i18n::detect_system()
                 }
             },
-            profile: 0,
+
             root_selection: 0,
             server: ServerState::Stopped,
             vm_images: None,
@@ -317,12 +344,8 @@ impl App {
                 *running != current
             })
     }
-    pub fn config_len(&self) -> usize {
-        if self.setup { 19 } else { 18 }
-    }
-
-    pub fn config_order(&self) -> &'static [usize] {
-        &CONFIG_ORDER[..self.config_len()]
+    pub fn config_order(&self) -> &'static [Setting] {
+        &CONFIG_ORDER
     }
 
     fn select_config(&mut self, direction: i32) {
@@ -515,18 +538,6 @@ impl App {
                     self.log(Level::Error, message);
                 }
             },
-            OperationEvent::NovaSourceLoaded(result) => {
-                self.busy = false;
-                match result {
-                    Ok(profile) => {
-                        self.profiles.push(profile);
-                        self.profile = self.profiles.len().saturating_sub(1);
-                        self.modal = Some(Modal::ImportPreview);
-                        self.log_localized(Level::Info, i18n::Messages::nova_folder_verified);
-                    }
-                    Err(message) => self.log(Level::Error, message),
-                }
-            }
             OperationEvent::BrowserLoginFinished(result) => {
                 self.browser_login_running = false;
                 self.busy = false;
@@ -627,7 +638,6 @@ impl App {
                         };
                         self.log(level, text.clone());
                         if self.setup {
-                            self.step = 4;
                             self.modal = Some(Modal::SetupResult(text));
                         }
                         if self.restart_needed() {
@@ -887,7 +897,7 @@ impl App {
                 .unwrap_or_default(),
             Field::Root => String::new(),
             Field::NgrokDomain => self.draft.ngrok_domain.clone().unwrap_or_default(),
-            Field::NovaSource => String::new(),
+
             Field::ProjectUrl => self.draft.chatgpt_project_url.clone().unwrap_or_default(),
             Field::VmHome => self
                 .draft
@@ -929,17 +939,6 @@ impl App {
                     return None;
                 }
                 self.draft.ngrok_domain = (!value.is_empty()).then(|| value.to_string());
-            }
-            Field::NovaSource => {
-                let folder = PathBuf::from(value);
-                if !folder.is_absolute() {
-                    self.input_error = Some("Enter an absolute NovaGPT directory path.".into());
-                    return None;
-                }
-                self.modal = None;
-                self.input.clear();
-                self.busy = true;
-                return Some(Effect::LoadNovaSource(folder));
             }
             Field::VmHome => {
                 let path = PathBuf::from(value);
@@ -997,30 +996,30 @@ impl App {
     }
     fn config_action(&mut self) -> Option<Effect> {
         match self.config {
-            18 => {
+            Setting::UsageProfiler => {
                 self.draft.usage_profiler_enabled = !self.draft.usage_profiler_enabled;
                 self.log(
                     Level::Info,
                     "Usage profiler preference changed. Save and restart MCP to apply.",
                 );
             }
-            16 => {
+            Setting::AutoStart => {
                 self.draft.auto_start_mcp = !self.draft.auto_start_mcp;
                 self.log_localized(Level::Info, i18n::Messages::auto_start_changed);
             }
-            15 => {
+            Setting::Language => {
                 self.draft.language = self.draft.language.next();
                 self.log_localized(
                     Level::Info,
                     i18n::Messages::language_changed_save_to_keep_it_after,
                 );
             }
-            0 => self.start_edit(Field::Port),
-            1 => {
+            Setting::Port => self.start_edit(Field::Port),
+            Setting::VmEnabled => {
                 self.draft.vm_enabled = !self.draft.vm_enabled;
                 self.log_localized(Level::Info, i18n::Messages::vm_setting_changed);
             }
-            2 => {
+            Setting::BrowserEnabled => {
                 self.draft.browser_enabled = !self.draft.browser_enabled;
                 self.chrome_valid = Some(
                     crate::server_runtime::discover_chrome(
@@ -1031,9 +1030,9 @@ impl App {
                 );
                 self.log_localized(Level::Info, i18n::Messages::browser_setting_changed);
             }
-            3 => self.start_edit(Field::Chrome),
-            4 => self.start_edit(Field::Root),
-            5 => {
+            Setting::Chrome => self.start_edit(Field::Chrome),
+            Setting::AddRoot => self.start_edit(Field::Root),
+            Setting::RemoveRoot => {
                 if !self.draft.allowed_roots.is_empty() {
                     self.root_selection = 0;
                     self.modal = Some(Modal::Roots);
@@ -1041,61 +1040,30 @@ impl App {
                     self.log_localized(Level::Warn, i18n::Messages::no_additional_directories);
                 }
             }
-            6 => {
-                if !self.profiles.is_empty() {
-                    self.profile = (self.profile + 1) % self.profiles.len();
-                } else {
-                    self.log_localized(Level::Warn, i18n::Messages::no_import_profiles);
-                }
-            }
-            7 => {
-                if self.profiles.get(self.profile).is_some_and(|p| {
-                    p.port.is_some() || p.ngrok_domain.is_some() || p.tunnel.is_some()
-                }) {
-                    self.modal = Some(Modal::ImportPreview);
-                } else {
-                    self.log_localized(Level::Warn, i18n::Messages::no_import_port);
-                }
-            }
-            8 => {
-                // The first Save keypress must actually ask to save, even in
-                // the initial setup steps. Previously it only jumped to
-                // Review, making the workspace appear impossible to save.
-                if self.setup && self.step < 3 {
-                    self.step = 3;
-                }
+            Setting::Save => {
                 self.confirm(Confirm::Save);
             }
-            9 => {
+            Setting::Discard => {
                 if self.dirty() {
                     self.confirm(Confirm::Discard);
                 }
             }
-            10 => {
+            Setting::HttpToken => {
                 if !self.busy {
                     self.busy = true;
                     return Some(Effect::EnsureToken);
                 }
             }
-            11 => {
+            Setting::NgrokEnabled => {
                 self.draft.ngrok_enabled = !self.draft.ngrok_enabled;
                 self.log_localized(
                     Level::Info,
                     i18n::Messages::ngrok_preference_changed_save_to_confirm,
                 );
             }
-            12 => self.start_edit(Field::NgrokDomain),
-            13 => {
-                if !self.busy {
-                    self.start_edit(Field::NovaSource);
-                }
-            }
-            14 if self.setup && self.step < 4 => {
-                self.step = (self.step + 1).min(3);
-            }
-            17 => self.start_edit(Field::ProjectUrl),
-            19 => self.start_edit(Field::VmHome),
-            _ => {}
+            Setting::NgrokDomain => self.start_edit(Field::NgrokDomain),
+            Setting::ProjectUrl => self.start_edit(Field::ProjectUrl),
+            Setting::VmHome => self.start_edit(Field::VmHome),
         }
         None
     }
@@ -1124,16 +1092,6 @@ impl App {
                     self.log_localized(Level::Info, i18n::Messages::validation_saving);
                     Some(Effect::Save(self.draft.clone(), self.setup))
                 }
-            }
-            Confirm::Import => {
-                if let Some(profile) = self.profiles.get(self.profile) {
-                    crate::settings::import_supported(&mut self.draft, profile);
-                    self.log_localized(
-                        Level::Success,
-                        i18n::Messages::port_and_approved_ngrok_settings_imported_into,
-                    );
-                }
-                None
             }
             Confirm::RemoveRoot => {
                 if self.root_selection < self.draft.allowed_roots.len() {
@@ -1223,14 +1181,6 @@ impl App {
                     }
                     _ => {}
                 },
-                Modal::ImportPreview => match key.code {
-                    KeyCode::Esc | KeyCode::Char('n') => self.modal = None,
-                    KeyCode::Enter | KeyCode::Char('y') => {
-                        self.modal = None;
-                        self.confirm(Confirm::Import);
-                    }
-                    _ => {}
-                },
                 Modal::Sessions => match key.code {
                     KeyCode::Esc => self.modal = None,
                     KeyCode::Up => {
@@ -1315,20 +1265,12 @@ impl App {
                 }
             }
             KeyCode::Esc => {
-                if self.setup && self.tab == 2 && self.step > 0 && self.step < 4 {
-                    self.step -= 1;
-                } else if self.tab == 1 && self.audit_view {
+                if self.tab == 1 && self.audit_view {
                     self.audit_view = false;
                     self.log_offset = 0;
                 } else if self.tab != 0 {
                     self.tab = 0;
                 }
-            }
-            KeyCode::Char('n') if self.setup && self.tab == 2 && self.step < 4 => {
-                self.step = (self.step + 1).min(3)
-            }
-            KeyCode::Char('b') if self.setup && self.tab == 2 => {
-                self.step = self.step.saturating_sub(1)
             }
             _ if self.tab == 4 && !self.busy => {
                 return self.vm_tab.key(key.code, &self.persisted, self.server);
@@ -1371,7 +1313,7 @@ impl App {
                 return self.activate_command(index);
             }
             KeyCode::Char('s') if self.tab == 2 && !self.busy => {
-                self.config = 8;
+                self.config = Setting::Save;
                 return self.config_action();
             }
             _ => {}

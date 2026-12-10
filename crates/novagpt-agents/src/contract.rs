@@ -152,8 +152,6 @@ pub struct AgentInfo {
     pub connector_name: Option<String>,
     /// Explicitly requested throwaway guest, never implied by MCP session identity.
     pub vm: Option<AgentVmLease>,
-    /// unchecked (legacy local API), probing, verified, unavailable, not_required.
-    pub capability_status: String,
     pub result: Option<AgentOutput>,
     pub error: Option<String>,
     pub external_conversation: Option<String>,

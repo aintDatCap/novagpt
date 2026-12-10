@@ -1,9 +1,12 @@
 //! Authenticated activity and bounded subscriptions.
 use super::{
-    ActivityEvent, AgentActivity, AgentActivityWait, AgentError, AgentInfo, AgentManager,
-    AgentResult, AgentState, AgentWait, MAX_ACTIVITY_REPORTS, MAX_WAIT_SECONDS,
+    ActivityEvent, AgentActivity, AgentActivityWait, AgentError, AgentManager, AgentResult,
+    AgentState, AgentWait, MAX_ACTIVITY_REPORTS, MAX_WAIT_SECONDS,
 };
-use tokio::time::{Duration, timeout};
+use tokio::{
+    sync::watch,
+    time::{Duration, timeout},
+};
 
 impl AgentManager {
     /// Report one safe, authenticated event for a ready, nonterminal execution.
@@ -73,112 +76,88 @@ impl AgentManager {
         if !(1..=MAX_WAIT_SECONDS).contains(&max_wait_seconds) {
             return Err(AgentError::Invalid);
         }
-        if self.recovered().iter().any(|info| info.id == id)
-            && !self.inner.entries.lock().await.contains_key(id)
-        {
+        let Some(mut updates) = self.subscribe(id).await? else {
             return Ok(AgentActivityWait {
                 activity: self.activity_since(id, after_sequence).await?,
                 timed_out: false,
             });
-        }
-        let mut updates = {
-            let entries = self.inner.entries.lock().await;
-            entries
-                .get(id)
-                .ok_or(AgentError::NotFound)?
-                .updates
-                .subscribe()
         };
-        let changed = |info: &AgentInfo| {
-            info.activity_sequence > after_sequence
-                || known_epoch.is_some_and(|epoch| info.epoch != epoch)
+        let changed = |activity: &AgentActivity| {
+            activity.cursor > after_sequence
+                || known_epoch.is_some_and(|epoch| activity.epoch != epoch)
                 || matches!(
-                    info.state,
+                    activity.state,
                     AgentState::Completed | AgentState::Failed | AgentState::Cancelled
                 )
         };
-        let initial = updates.borrow_and_update().clone();
-        let timed_out = if changed(&initial) {
-            false
-        } else {
-            match timeout(Duration::from_secs(max_wait_seconds), async {
-                loop {
-                    updates.changed().await.map_err(|_| AgentError::Backend)?;
-                    if changed(&updates.borrow_and_update()) {
-                        return Ok::<(), AgentError>(());
-                    }
+        let update = timeout(Duration::from_secs(max_wait_seconds), async {
+            loop {
+                let activity = self.activity_since(id, after_sequence).await?;
+                if changed(&activity) {
+                    return Ok::<_, AgentError>(activity);
                 }
-            })
-            .await
-            {
-                Ok(Ok(())) => false,
-                Ok(Err(error)) => return Err(error),
-                Err(_) => true,
+                updates.changed().await.map_err(|_| AgentError::Backend)?;
+            }
+        })
+        .await;
+        let (activity, timed_out) = match update {
+            Ok(result) => (result?, false),
+            Err(_) => {
+                let activity = self.activity_since(id, after_sequence).await?;
+                let timed_out = !changed(&activity);
+                (activity, timed_out)
             }
         };
-        let activity = self.activity_since(id, after_sequence).await?;
         Ok(AgentActivityWait {
-            timed_out: timed_out
-                && matches!(activity.state, AgentState::Running | AgentState::Waiting)
-                && activity.cursor <= after_sequence
-                && !known_epoch.is_some_and(|epoch| activity.epoch != epoch),
             activity,
+            timed_out,
         })
     }
 
-    /// Wait for the next terminal or human-action state using a watch channel.
-    /// No polling loops or mutex guards are held across the wait; callers can
-    /// repeat a timed-out request without interrupting the running subagent.
+    /// Subscribe before reading the authoritative record, so a transition
+    /// between the read and the wait cannot be lost. Recovered records never
+    /// change, and therefore need no subscription.
+    async fn subscribe(&self, id: &str) -> AgentResult<Option<watch::Receiver<()>>> {
+        let entries = self.inner.entries.lock().await;
+        if let Some(entry) = entries.get(id) {
+            return Ok(Some(entry.updates.subscribe()));
+        }
+        if self.recovered().iter().any(|info| info.id == id) {
+            return Ok(None);
+        }
+        Err(AgentError::NotFound)
+    }
+
+    /// Wait for a terminal or human-action state using notifications, not a
+    /// second mutable snapshot. Timeout never cancels the worker.
     pub async fn wait(&self, id: &str, max_wait_seconds: u64) -> AgentResult<AgentWait> {
         if !(1..=MAX_WAIT_SECONDS).contains(&max_wait_seconds) {
             return Err(AgentError::Invalid);
         }
-        if let Some(info) = self.recovered().iter().find(|info| info.id == id)
-            && !self.inner.entries.lock().await.contains_key(id)
-        {
+        let Some(mut updates) = self.subscribe(id).await? else {
             return Ok(AgentWait {
-                agent: info.clone(),
+                agent: self.result(id).await?,
                 timed_out: false,
             });
-        }
-        let mut changes = {
-            let agents = self.inner.entries.lock().await;
-            agents
-                .get(id)
-                .ok_or(AgentError::NotFound)?
-                .updates
-                .subscribe()
         };
-        let snapshot = changes.borrow_and_update().clone();
-        if snapshot.state != AgentState::Running {
-            return Ok(AgentWait {
-                agent: snapshot,
-                timed_out: false,
-            });
-        }
         let update = timeout(Duration::from_secs(max_wait_seconds), async {
             loop {
-                changes.changed().await.map_err(|_| AgentError::Backend)?;
-                let snapshot = changes.borrow_and_update().clone();
-                if snapshot.state != AgentState::Running {
-                    return Ok(snapshot);
+                let agent = self.result(id).await?;
+                if agent.state != AgentState::Running {
+                    return Ok::<_, AgentError>(agent);
                 }
+                updates.changed().await.map_err(|_| AgentError::Backend)?;
             }
         })
         .await;
-        match update {
-            Ok(Ok(agent)) => Ok(AgentWait {
-                agent,
-                timed_out: false,
-            }),
-            Ok(Err(error)) => Err(error),
+        let (agent, timed_out) = match update {
+            Ok(result) => (result?, false),
             Err(_) => {
-                let agent = changes.borrow().clone();
-                Ok(AgentWait {
-                    timed_out: agent.state == AgentState::Running,
-                    agent,
-                })
+                let agent = self.result(id).await?;
+                let timed_out = agent.state == AgentState::Running;
+                (agent, timed_out)
             }
-        }
+        };
+        Ok(AgentWait { agent, timed_out })
     }
 }

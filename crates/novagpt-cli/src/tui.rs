@@ -5,7 +5,7 @@ mod operations;
 mod render;
 mod vm_tab;
 
-use crate::settings::{ImportProfile, LocalSettings};
+use crate::settings::LocalSettings;
 use crossterm::{
     event::{self, Event},
     execute,
@@ -81,13 +81,7 @@ fn initial_effects(app: &mut model::App) -> Vec<model::Effect> {
     effects
 }
 
-pub fn run(
-    root: PathBuf,
-    settings: LocalSettings,
-    setup: bool,
-    profiles: Vec<ImportProfile>,
-    handle: Handle,
-) -> io::Result<()> {
+pub fn run(root: PathBuf, settings: LocalSettings, setup: bool, handle: Handle) -> io::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -95,7 +89,7 @@ pub fn run(
         ));
     }
     let (_guard, mut terminal) = TerminalGuard::open()?;
-    let mut app = model::App::new(root, settings, setup, profiles);
+    let mut app = model::App::new(root, settings, setup);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut controller = operations::Controller::new(handle, tx);
     for effect in initial_effects(&mut app) {
@@ -130,14 +124,14 @@ pub fn run(
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-    use model::{App, Effect, Field, Level, Modal, OperationEvent, ServerState};
+    use model::{App, Effect, Field, Level, Modal, OperationEvent, ServerState, Setting};
     use ratatui::backend::TestBackend;
     use std::sync::{Arc, Mutex};
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
     fn app() -> App {
-        App::new(PathBuf::from("."), LocalSettings::default(), false, vec![])
+        App::new(PathBuf::from("."), LocalSettings::default(), false)
     }
     #[test]
     fn stopping_ignores_late_readiness_and_blocks_restart() {
@@ -170,12 +164,12 @@ mod tests {
             auto_start_mcp: true,
             ..LocalSettings::default()
         };
-        let mut regular = App::new(PathBuf::from("."), autostart.clone(), false, vec![]);
+        let mut regular = App::new(PathBuf::from("."), autostart.clone(), false);
         assert!(matches!(
             initial_effects(&mut regular).as_slice(),
             [Effect::EnsureToken, Effect::LoadSessions, Effect::Start(_)]
         ));
-        let mut setup = App::new(PathBuf::from("."), autostart, true, vec![]);
+        let mut setup = App::new(PathBuf::from("."), autostart, true);
         assert!(matches!(
             initial_effects(&mut setup).as_slice(),
             [Effect::EnsureToken, Effect::LoadSessions]
@@ -366,15 +360,10 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let mut a = App::new(
-            dir.path().to_path_buf(),
-            LocalSettings::default(),
-            false,
-            vec![],
-        );
+        let mut a = App::new(dir.path().to_path_buf(), LocalSettings::default(), false);
         a.draft.port = 9191;
         a.tab = 2;
-        a.config = 8;
+        a.config = Setting::Save;
         assert!(a.key(key(KeyCode::Enter)).is_none());
         assert!(matches!(
             a.modal,
@@ -409,25 +398,20 @@ mod tests {
                 std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))
                     .unwrap();
             }
-            let mut app = App::new(
-                temp.path().to_path_buf(),
-                LocalSettings::default(),
-                true,
-                vec![],
-            );
+            let mut app = App::new(temp.path().to_path_buf(), LocalSettings::default(), true);
             app.tab = 2;
-            app.step = 1; // The user need not reach Review before saving.
+
             if ngrok_enabled {
-                app.config = 11;
+                app.config = Setting::NgrokEnabled;
                 app.key(key(KeyCode::Enter));
             }
             if auto_start_mcp {
-                app.config = 16;
+                app.config = Setting::AutoStart;
                 app.key(key(KeyCode::Enter));
             }
             assert!(app.dirty());
             assert!(app.key(key(KeyCode::Char('s'))).is_none());
-            assert_eq!(app.step, 3);
+
             assert!(matches!(
                 app.modal,
                 Some(Modal::Confirm(model::Confirm::Save))
@@ -451,7 +435,7 @@ mod tests {
                 settings
             );
             assert!(!app.dirty());
-            assert_eq!(app.step, 4);
+
             assert!(matches!(app.modal, Some(Modal::SetupResult(_))));
         }
     }
@@ -460,7 +444,7 @@ mod tests {
     fn saving_errors_are_visible_without_switching_to_activity() {
         let mut app = app();
         app.tab = 2;
-        app.config = 11;
+        app.config = Setting::NgrokEnabled;
         app.key(key(KeyCode::Enter));
         let previous = app.persisted.clone();
         app.key(key(KeyCode::Char('s')));
@@ -478,89 +462,6 @@ mod tests {
         assert!(!app.busy);
     }
 
-    #[test]
-    fn import_port_ngrok_and_only_after_approval() {
-        let dir = tempfile::tempdir().unwrap();
-        let profile = ImportProfile {
-            source: "NovaGPT",
-            origin: PathBuf::from("fixture.json"),
-            root_label: "sample".into(),
-            port: Some(9393),
-            tunnel: Some("ngrok".into()),
-            ngrok_domain: Some("nova-fixture.ngrok-free.dev".into()),
-        };
-        let mut a = App::new(
-            dir.path().to_path_buf(),
-            LocalSettings::default(),
-            true,
-            vec![profile],
-        );
-        a.step = 2;
-        a.config = 7;
-        a.key(key(KeyCode::Enter));
-        assert_eq!(a.draft.port, 8787);
-        assert!(!a.draft.ngrok_enabled);
-        a.key(key(KeyCode::Esc));
-        assert_eq!(a.draft.port, 8787);
-        a.key(key(KeyCode::Enter));
-        a.key(key(KeyCode::Enter));
-        assert_eq!(a.draft.port, 8787);
-        a.key(key(KeyCode::Char('y')));
-        assert_eq!(a.draft.port, 9393);
-        assert!(a.draft.ngrok_enabled);
-        assert_eq!(
-            a.draft.ngrok_domain.as_deref(),
-            Some("nova-fixture.ngrok-free.dev")
-        );
-        assert!(!a.draft.vm_enabled);
-        assert!(!a.draft.browser_enabled);
-        assert!(!dir.path().join("NovaGPT/config.json").exists());
-        // Imported ngrok preference is honored by the normal start command.
-        a.tab = 0;
-        assert!(a.key(key(KeyCode::Enter)).is_none()); // Unsaved changes block launch.
-        a.tab = 2;
-        a.key(key(KeyCode::Char('n')));
-        assert_eq!(a.step, 3);
-    }
-    #[test]
-    fn nova_workspace_selection_previews_then_imports_only_after_confirmation() {
-        let mut app = app();
-        app.tab = 2;
-        app.config = 13;
-        assert!(app.key(key(KeyCode::Enter)).is_none());
-        assert!(matches!(app.modal, Some(Modal::Edit(Field::NovaSource))));
-        let path = if cfg!(windows) {
-            "C:\\Projects\\example"
-        } else {
-            "/tmp/example"
-        };
-        for ch in path.chars() {
-            app.key(key(KeyCode::Char(ch)));
-        }
-        assert!(matches!(
-            app.key(key(KeyCode::Enter)),
-            Some(Effect::LoadNovaSource(_))
-        ));
-        assert!(app.busy);
-        app.on_event(OperationEvent::NovaSourceLoaded(Ok(ImportProfile {
-            source: "NovaGPT",
-            origin: PathBuf::from("source/.novagpt/config.json"),
-            root_label: "source".into(),
-            port: Some(9977),
-            tunnel: Some("none".into()),
-            ngrok_domain: None,
-        })));
-        assert!(matches!(app.modal, Some(Modal::ImportPreview)));
-        assert_eq!(app.draft.port, 8787);
-        app.key(key(KeyCode::Enter));
-        assert!(matches!(
-            app.modal,
-            Some(Modal::Confirm(model::Confirm::Import))
-        ));
-        app.key(key(KeyCode::Char('y')));
-        assert_eq!(app.draft.port, 9977);
-        assert!(app.dirty());
-    }
     #[test]
     fn missing_ngrok_requires_explicit_install_confirmation() {
         let mut app = app();
@@ -595,7 +496,7 @@ mod tests {
             auto_start_mcp: true,
             ..LocalSettings::default()
         };
-        let mut enabled = App::new(PathBuf::from("."), config.clone(), false, vec![]);
+        let mut enabled = App::new(PathBuf::from("."), config.clone(), false);
         assert!(matches!(enabled.start_on_launch(), Some(Effect::Start(_))));
         assert_eq!(enabled.server, ServerState::Starting);
         let mut ngrok = App::new(
@@ -605,13 +506,12 @@ mod tests {
                 ..config.clone()
             },
             false,
-            vec![],
         );
         assert!(matches!(
             ngrok.start_on_launch(),
             Some(Effect::StartNgrok(_))
         ));
-        let mut setup = App::new(PathBuf::from("."), config, true, vec![]);
+        let mut setup = App::new(PathBuf::from("."), config, true);
         assert!(setup.start_on_launch().is_none());
         assert_eq!(setup.server, ServerState::Stopped);
     }
@@ -623,15 +523,15 @@ mod tests {
             ngrok_domain: Some("fixture.ngrok-free.dev".into()),
             ..LocalSettings::default()
         };
-        let mut a = App::new(PathBuf::from("."), settings, false, vec![]);
+        let mut a = App::new(PathBuf::from("."), settings, false);
         assert!(matches!(a.key(key(KeyCode::Enter)),
             Some(Effect::StartNgrok(config)) if config.ngrok_domain.as_deref() == Some("fixture.ngrok-free.dev")));
         let mut b = app();
         b.tab = 2;
-        b.config = 11;
+        b.config = Setting::NgrokEnabled;
         b.key(key(KeyCode::Enter));
         assert!(b.draft.ngrok_enabled);
-        b.config = 12;
+        b.config = Setting::NgrokDomain;
         b.key(key(KeyCode::Enter));
         assert!(matches!(b.modal, Some(Modal::Edit(Field::NgrokDomain))));
         for character in "https://bad.example/path".chars() {
@@ -751,7 +651,7 @@ mod tests {
             browser_enabled: true,
             ..LocalSettings::default()
         };
-        let mut app = App::new(PathBuf::from("."), settings, false, vec![]);
+        let mut app = App::new(PathBuf::from("."), settings, false);
         app.on_event(OperationEvent::Server(ServerState::Running));
         assert_eq!(app.visible_commands(), vec![8, 10, 1, 2]);
         app.command = 10;
@@ -803,7 +703,7 @@ mod tests {
             browser_enabled: true,
             ..LocalSettings::default()
         };
-        let mut app = App::new(PathBuf::from("."), settings, false, vec![]);
+        let mut app = App::new(PathBuf::from("."), settings, false);
         app.command = 9;
         let effect = app.key(key(KeyCode::Enter));
         assert!(matches!(effect, Some(Effect::OpenAgentBrowser(config)) if config.browser_enabled));
@@ -858,21 +758,39 @@ mod tests {
     }
 
     #[test]
+    fn setup_and_normal_settings_share_all_rows_including_discard() {
+        for setup in [false, true] {
+            let mut a = App::new(PathBuf::from("."), LocalSettings::default(), setup);
+            a.tab = 2;
+            assert_eq!(a.config_order().len(), 16);
+            for _ in 0..16 {
+                a.key(key(KeyCode::Down));
+            }
+            assert_eq!(a.config, Setting::Discard);
+            a.draft.port += 1;
+            a.key(key(KeyCode::Enter));
+            assert!(matches!(a.modal, Some(Modal::Confirm(_))));
+            a.key(key(KeyCode::Char('y')));
+            assert!(!a.dirty());
+        }
+    }
+
+    #[test]
     fn grouped_settings_navigation_and_home_rendering() {
         let mut a = app();
         a.tab = 2;
         a.key(key(KeyCode::Up));
-        assert_eq!(a.config, 18);
+        assert_eq!(a.config, Setting::UsageProfiler);
         a.key(key(KeyCode::Up));
-        assert_eq!(a.config, 15);
+        assert_eq!(a.config, Setting::Language);
         a.key(key(KeyCode::Down));
-        assert_eq!(a.config, 18);
+        assert_eq!(a.config, Setting::UsageProfiler);
         a.key(key(KeyCode::Down));
-        assert_eq!(a.config, 0);
+        assert_eq!(a.config, Setting::Port);
         a.key(key(KeyCode::Down));
-        assert_eq!(a.config, 16);
+        assert_eq!(a.config, Setting::AutoStart);
         a.key(key(KeyCode::Down));
-        assert_eq!(a.config, 11);
+        assert_eq!(a.config, Setting::NgrokEnabled);
 
         let mut t = Terminal::new(TestBackend::new(124, 36)).unwrap();
         t.draw(|f| render::draw(f, &a)).unwrap();
@@ -887,13 +805,13 @@ mod tests {
         };
         let shown = screen(&t);
         assert!(shown.contains("CONNECTION"));
-        a.config = 2;
+        a.config = Setting::BrowserEnabled;
         t.draw(|f| render::draw(f, &a)).unwrap();
         assert!(screen(&t).contains("BROWSER"));
-        a.config = 19;
+        a.config = Setting::VmHome;
         t.draw(|f| render::draw(f, &a)).unwrap();
         assert!(screen(&t).contains("VM storage directory"));
-        a.config = 8;
+        a.config = Setting::Save;
         t.draw(|f| render::draw(f, &a)).unwrap();
         assert!(screen(&t).contains("APPLY CHANGES"));
 
@@ -931,7 +849,7 @@ mod tests {
         assert!(!shown(&terminal).contains("Panoramica dei servizi"));
 
         a.tab = 2;
-        a.config = 15;
+        a.config = Setting::Language;
         a.key(key(KeyCode::Enter));
         assert_eq!(a.draft.language, LanguageChoice::English);
         a.key(key(KeyCode::Enter));
@@ -945,7 +863,7 @@ mod tests {
         assert!(shown(&terminal).contains("Panoramica dei servizi"));
 
         a.tab = 2;
-        a.config = 15;
+        a.config = Setting::Language;
         a.system_language = Language::Italian;
         a.key(key(KeyCode::Enter));
         assert_eq!(a.draft.language, LanguageChoice::Auto);
@@ -1051,17 +969,12 @@ mod tests {
     #[test]
     fn chrome_validation_and_root_revocation_require_explicit_actions() {
         let dir = tempfile::tempdir().unwrap();
-        let mut a = App::new(
-            dir.path().to_path_buf(),
-            LocalSettings::default(),
-            false,
-            vec![],
-        );
+        let mut a = App::new(dir.path().to_path_buf(), LocalSettings::default(), false);
         a.tab = 2;
-        a.config = 2;
+        a.config = Setting::BrowserEnabled;
         a.key(key(KeyCode::Enter));
         assert!(a.draft.browser_enabled);
-        a.config = 3;
+        a.config = Setting::Chrome;
         a.key(key(KeyCode::Enter));
         assert!(matches!(a.modal, Some(Modal::Edit(Field::Chrome))));
         let invalid = if cfg!(windows) {
@@ -1080,7 +993,7 @@ mod tests {
         assert_eq!(a.chrome_valid, Some(false));
         assert!(a.draft.validate().is_err());
         a.draft.allowed_roots.push(dir.path().to_path_buf());
-        a.config = 5;
+        a.config = Setting::RemoveRoot;
         a.key(key(KeyCode::Enter));
         assert!(matches!(a.modal, Some(Modal::Roots)));
         a.key(key(KeyCode::Esc));
@@ -1098,7 +1011,7 @@ mod tests {
     fn config_can_generate_token_without_exposing_its_value() {
         let mut app = app();
         app.tab = 2;
-        app.config = 10;
+        app.config = Setting::HttpToken;
         assert!(matches!(
             app.key(key(KeyCode::Enter)),
             Some(Effect::EnsureToken)
@@ -1154,7 +1067,7 @@ mod tests {
     }
 
     fn app_with(settings: LocalSettings) -> App {
-        App::new(PathBuf::from("."), settings, false, vec![])
+        App::new(PathBuf::from("."), settings, false)
     }
     fn browser_settings() -> LocalSettings {
         LocalSettings {
@@ -1208,7 +1121,7 @@ mod tests {
     fn vm_home_edit_rejects_relative_paths_and_can_clear_old_selection() {
         let mut a = app();
         a.tab = 2;
-        a.config = 19;
+        a.config = Setting::VmHome;
         assert!(a.key(key(KeyCode::Enter)).is_none());
         assert!(matches!(a.modal, Some(Modal::Edit(model::Field::VmHome))));
         for ch in "relative/vms".chars() {
@@ -1237,7 +1150,7 @@ mod tests {
     fn project_url_edit_normalizes_and_rejects_other_origins() {
         let mut a = app_with(browser_settings());
         a.tab = 2;
-        a.config = 17;
+        a.config = Setting::ProjectUrl;
         assert!(a.key(key(KeyCode::Enter)).is_none());
         assert!(matches!(
             a.modal,
@@ -1419,7 +1332,7 @@ mod tests {
     fn usage_profiler_requires_explicit_saved_opt_in() {
         let mut a = app();
         a.tab = 2;
-        a.config = 18;
+        a.config = Setting::UsageProfiler;
         assert!(!a.draft.usage_profiler_enabled);
         a.key(key(KeyCode::Enter));
         assert!(a.draft.usage_profiler_enabled);

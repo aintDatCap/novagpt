@@ -12,10 +12,10 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 reqwest.workspace = true
-tokio-tungstenite.workspace = true
-futures-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
 tempfile = "3"
 novagpt-browser-driver = { path = "../novagpt-browser-driver", features = ["test-support"] }
