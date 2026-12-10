@@ -3,7 +3,9 @@
 use crate::{NovaError, NovaResult, WorkspaceRegistry};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fs, io::Write};
+use std::collections::HashSet;
+#[cfg(test)]
+use std::fs;
 
 const RELATIVE: &str = ".ai-bridge/pro-context.md";
 const MAX_FILES: usize = 12;
@@ -80,28 +82,8 @@ impl WorkspaceRegistry {
             content.push_str(&fragment);
             included.push(document.path);
         }
-        let target = self.resolve(workspace_id, RELATIVE, true)?;
-        self.with_write_lock(&target, || {
-            self.resolve(workspace_id, RELATIVE, true)?;
-            if target.exists() {
-                return Err(NovaError::InvalidInput(
-                    "Context bundle already exists; never overwrite automatically".into(),
-                ));
-            }
-            let parent = target.parent().ok_or(NovaError::OutsideAllowedRoot)?;
-            fs::create_dir_all(parent)?;
-            self.resolve(workspace_id, RELATIVE, true)?;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)?;
-            if let Err(error) = file
-                .write_all(content.as_bytes())
-                .and_then(|_| file.sync_all())
-            {
-                let _ = fs::remove_file(&target);
-                return Err(NovaError::Io(error));
-            }
+        self.create_new_file(workspace_id, RELATIVE, &content)?;
+        {
             Ok(ProContextReceipt {
                 path: RELATIVE.into(),
                 bytes: content.len(),
@@ -109,7 +91,7 @@ impl WorkspaceRegistry {
                 files_included: included,
                 truncated: false,
             })
-        })
+        }
     }
 }
 

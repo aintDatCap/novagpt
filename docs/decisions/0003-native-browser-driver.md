@@ -184,3 +184,5 @@ The source demonstrates a **Selenium/WebDriver** wrapper: a patcher downloads an
 - `cargo test -p novagpt-browser --test real_browser -- --ignored --nocapture` — the ChatGPT adapter's browsing transport against real Chrome/ChromeDriver and a loopback fixture, including navigation/read/type/click/screenshot/console/close.
 
 **Remaining limitations:** live ChatGPT account login, Cloudflare/manual verification, and live response completion are still not verified; macOS/Windows, live ChromeDriver ≤114, Chrome 144+ consent-based attach, and the headless identity-evasion layer remain unimplemented or untested. ChromeDriver must support `goog/cdp/execute` for the adapter's physical-input/screenshot commands; this is tested on ChromeDriver 156 and documented in the parity report.
+
+**2026-12-10 amendment:** [ADR 0008](0008-chrome-for-testing-only.md) supersedes the legacy ChromeDriver download/layout decision; the managed installer now requires Chrome for Testing (115+). Earlier historical test statements remain historical.

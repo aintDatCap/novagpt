@@ -3,6 +3,7 @@ mod command_ops;
 mod context_ops;
 mod fs_ops;
 mod git_ops;
+mod guarded_file;
 mod handoff_ops;
 mod handoff_status;
 mod image_ops;

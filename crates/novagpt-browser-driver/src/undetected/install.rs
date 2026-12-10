@@ -4,7 +4,7 @@
 //! - ChromeDriver and Chrome are distinct binaries; only ChromeDriver is
 //!   downloaded and patched here.
 //! - The requested Chrome *milestone* selects a matching driver release.
-//! - Downloads are HTTPS-only from two documented hosts, bounded, redirect
+//! - Downloads are HTTPS-only from documented CfT hosts, bounded, redirect
 //!   free, and optionally pinned to a caller-supplied SHA-256.
 //! - Archives are parsed defensively: no traversal, symlinks, duplicates,
 //!   oversized or unexpected entries. Only the exact driver entry is written.
@@ -17,8 +17,8 @@
 use super::{
     error::UpstreamError,
     manifest::{
-        self, CFT_MILESTONES_URL, CFT_STABLE_URL, allowed_download_url, allowed_fetch_url,
-        archive_binary_path,
+        self, CFT_MILESTONES_URL, CFT_STABLE_URL, MIN_SUPPORTED_MILESTONE, allowed_download_url,
+        allowed_fetch_url,
     },
     patch::PatchReport,
     patch::{PatchStatus, contains_version, patch_driver},
@@ -65,6 +65,48 @@ pub struct InstallRequest {
     pub archive_sha256: Option<[u8; 32]>,
     /// Test/deployment override; never taken from a remote request.
     pub platform: Option<Platform>,
+}
+
+/// One canonical version-selection policy for installation and offline lookup.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReleaseSelection {
+    Exact(ChromeVersion),
+    Milestone(u32),
+    Stable,
+}
+
+impl InstallRequest {
+    fn selection(&self) -> Result<ReleaseSelection, UpstreamError> {
+        let selection = match (self.exact_version, self.milestone) {
+            (Some(version), Some(milestone)) if version.milestone() != milestone => {
+                return Err(UpstreamError::InvalidConfig);
+            }
+            (Some(version), _) => ReleaseSelection::Exact(version),
+            (None, Some(milestone)) => ReleaseSelection::Milestone(milestone),
+            (None, None) => self
+                .chrome_version
+                .map_or(ReleaseSelection::Stable, |version| {
+                    ReleaseSelection::Milestone(version.milestone())
+                }),
+        };
+        if selection
+            .cache_key()
+            .is_some_and(|(_, milestone)| milestone < MIN_SUPPORTED_MILESTONE)
+        {
+            return Err(UpstreamError::InvalidConfig);
+        }
+        Ok(selection)
+    }
+}
+
+impl ReleaseSelection {
+    fn cache_key(self) -> Option<(Option<ChromeVersion>, u32)> {
+        match self {
+            Self::Exact(version) => Some((Some(version), version.milestone())),
+            Self::Milestone(milestone) => Some((None, milestone)),
+            Self::Stable => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -199,17 +241,7 @@ impl ChromeDriverStore {
     /// installation is never executed.
     pub async fn install(&self, request: InstallRequest) -> Result<InstalledDriver, UpstreamError> {
         let platform = request.platform.unwrap_or(self.platform);
-        let (exact, milestone) = match (request.exact_version, request.milestone) {
-            (Some(exact), Some(milestone)) if exact.milestone() != milestone => {
-                return Err(UpstreamError::InvalidConfig);
-            }
-            (Some(exact), _) => (Some(exact), Some(exact.milestone())),
-            (None, Some(0)) => {
-                return Err(UpstreamError::InvalidConfig);
-            }
-            (None, Some(milestone)) => (None, Some(milestone)),
-            (None, None) => (None, request.chrome_version.map(ChromeVersion::milestone)),
-        };
+        let selection = request.selection()?;
 
         let root = self.root.clone();
         spawn_blocking(move || ensure_store(&root))
@@ -218,7 +250,7 @@ impl ChromeDriverStore {
         let lease = self.acquire_lock().await?;
 
         // Re-check a complete existing installation while holding the lock.
-        if let Some(milestone) = milestone {
+        if let Some((exact, milestone)) = selection.cache_key() {
             let root = self.root.clone();
             let existing =
                 spawn_blocking(move || find_installed(&root, platform, exact, milestone))
@@ -230,15 +262,14 @@ impl ChromeDriverStore {
             }
         }
 
-        let release = match exact {
-            Some(version) => manifest::release_for(version, platform)?,
-            None => match milestone {
-                Some(milestone) => self.resolve_release(milestone, platform).await?,
-                // Upstream's no-version default is the current Stable release.
-                None => self.latest_stable().await?,
-            },
+        let release = match selection {
+            ReleaseSelection::Exact(version) => manifest::release_for(version, platform)?,
+            ReleaseSelection::Milestone(milestone) => {
+                self.resolve_release(milestone, platform).await?
+            }
+            ReleaseSelection::Stable => self.resolve_stable(platform).await?,
         };
-        if milestone.is_none() && exact.is_none() {
+        if selection == ReleaseSelection::Stable {
             let root = self.root.clone();
             let version = release.version;
             if let Some(driver) = spawn_blocking(move || {
@@ -290,12 +321,6 @@ impl ChromeDriverStore {
         milestone: u32,
         platform: Platform,
     ) -> Result<manifest::DriverRelease, UpstreamError> {
-        if milestone <= 114 {
-            let url = manifest::legacy_release_url(milestone);
-            let body = self.fetcher.fetch(&url, 256).await?;
-            let version = manifest::parse_legacy_release(&body, milestone)?;
-            return manifest::release_for(version, platform);
-        }
         let body = self
             .fetcher
             .fetch(CFT_MILESTONES_URL, 8 * 1024 * 1024)
@@ -348,18 +373,10 @@ impl ChromeDriverStore {
         request: InstallRequest,
     ) -> Result<Option<InstalledDriver>, UpstreamError> {
         let platform = request.platform.unwrap_or(self.platform);
-        let (exact, milestone) = match (request.exact_version, request.milestone) {
-            (Some(exact), Some(milestone)) if exact.milestone() != milestone => {
-                return Err(UpstreamError::InvalidConfig);
-            }
-            (Some(exact), _) => (Some(exact), exact.milestone()),
-            (None, Some(0)) => return Err(UpstreamError::InvalidConfig),
-            (None, Some(milestone)) => (None, milestone),
-            (None, None) => match request.chrome_version {
-                Some(chrome) => (None, chrome.milestone()),
-                None => return Err(UpstreamError::InvalidConfig),
-            },
-        };
+        let (exact, milestone) = request
+            .selection()?
+            .cache_key()
+            .ok_or(UpstreamError::InvalidConfig)?;
         if !self.root.exists() {
             return Ok(None);
         }
@@ -372,9 +389,16 @@ impl ChromeDriverStore {
     /// Stable release for a host without a detectable Chrome. Exposed for a
     /// deterministic CLI smoke path; normal launches always match Chrome.
     pub async fn latest_stable(&self) -> Result<manifest::DriverRelease, UpstreamError> {
+        self.resolve_stable(self.platform).await
+    }
+
+    async fn resolve_stable(
+        &self,
+        platform: Platform,
+    ) -> Result<manifest::DriverRelease, UpstreamError> {
         let body = self.fetcher.fetch(CFT_STABLE_URL, 8 * 1024 * 1024).await?;
         let version = manifest::parse_stable(&body)?;
-        manifest::release_for(version, self.platform)
+        manifest::release_for(version, platform)
     }
 }
 
@@ -523,11 +547,7 @@ fn install_verified(
     archive_digest: [u8; 32],
     source: &str,
 ) -> Result<InstalledDriver, UpstreamError> {
-    let binary_bytes = extract_driver(
-        archive,
-        &archive_binary_path(expected, platform),
-        MAX_BINARY_BYTES,
-    )?;
+    let binary_bytes = extract_driver(archive, &platform.archive_binary_path(), MAX_BINARY_BYTES)?;
     let temp_version = tempfile::Builder::new()
         .prefix(".extract-")
         .tempdir_in(root)
@@ -785,15 +805,11 @@ mod tests {
         Platform::current().expect("host platform")
     }
 
-    fn entry_name(version: &str) -> String {
-        archive_binary_path(version.parse().expect("version"), platform())
-    }
-
     #[tokio::test]
     async fn installs_verified_patched_driver_and_reuses_it_without_network() {
         let platform = platform();
         let version = "156.0.8078.80";
-        let entry = entry_name(version);
+        let entry = platform.archive_binary_path();
         let zip = zip_with(&[(&entry, &driver_bytes(version, false))]);
         let url = manifest::cft_download_url(version.parse().unwrap(), platform);
         let root = tempfile::tempdir().expect("store root");
@@ -827,7 +843,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_archive_digest_mismatch_before_installation() {
         let version = "156.0.8078.80";
-        let entry = entry_name(version);
+        let entry = platform().archive_binary_path();
         let zip = zip_with(&[(&entry, &driver_bytes(version, false))]);
         let url = manifest::cft_download_url(version.parse().unwrap(), platform());
         let fetcher = Arc::new(StaticFetcher::new(response_map(&[(&url, zip)])));
@@ -845,7 +861,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_traversal_symlink_duplicate_and_wrong_version_archives() {
         let version = "156.0.8078.80";
-        let entry = entry_name(version);
+        let entry = platform().archive_binary_path();
         for archive in [
             zip_with(&[("../escape", b"x"), (&entry, &driver_bytes(version, false))]),
             zip_with(&[("/absolute", b"x"), (&entry, &driver_bytes(version, false))]),
@@ -938,27 +954,74 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_layout_is_selected_for_old_milestones() {
-        let version = "114.0.5735.90";
-        // Legacy archives embed the platform binary name, which carries the
-        // `.exe` suffix on Windows.
-        let entry = platform().legacy_archive_binary_path();
-        let zip = zip_with(&[(entry, &driver_bytes(version, false))]);
-        let release_url = manifest::legacy_release_url(114);
-        let download_url = manifest::legacy_download_url(version.parse().unwrap(), platform());
+    async fn obsolete_milestones_are_rejected_before_io_for_install_and_lookup() {
+        let fetcher = Arc::new(StaticFetcher::new(response_map(&[])));
+        let root = tempfile::tempdir().expect("root");
+        let store =
+            ChromeDriverStore::with_fetcher(root.path().join("owned"), fetcher.clone()).unwrap();
+        let old = ChromeVersion::new(114, 0, 5735, 90);
+        for request in [
+            InstallRequest {
+                milestone: Some(114),
+                ..Default::default()
+            },
+            InstallRequest {
+                exact_version: Some(old),
+                ..Default::default()
+            },
+            InstallRequest {
+                chrome_version: Some(old),
+                ..Default::default()
+            },
+            InstallRequest {
+                milestone: Some(0),
+                ..Default::default()
+            },
+            InstallRequest {
+                exact_version: Some(ChromeVersion::new(156, 0, 0, 0)),
+                milestone: Some(155),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                store.install(request.clone()).await,
+                Err(UpstreamError::InvalidConfig)
+            );
+            assert_eq!(
+                store.locate(request).await,
+                Err(UpstreamError::InvalidConfig)
+            );
+        }
+        assert_eq!(fetcher.calls(), 0);
+        assert!(!store.root().exists());
+    }
+
+    #[tokio::test]
+    async fn stable_selection_uses_requested_platform() {
+        let version = "156.0.8078.80";
+        let target = if platform() == Platform::Win64 {
+            Platform::Linux64
+        } else {
+            Platform::Win64
+        };
+        let entry = target.archive_binary_path();
+        let archive = zip_with(&[(&entry, &driver_bytes(version, false))]);
+        let url = manifest::cft_download_url(version.parse().unwrap(), target);
+        let body = br#"{"channels":{"Stable":{"version":"156.0.8078.80"}}}"#.to_vec();
         let fetcher = Arc::new(StaticFetcher::new(response_map(&[
-            (&release_url, b"114.0.5735.90\n".to_vec()),
-            (&download_url, zip),
+            (CFT_STABLE_URL, body),
+            (&url, archive),
         ])));
         let root = tempfile::tempdir().expect("root");
         let store = ChromeDriverStore::with_fetcher(root.path().join("owned"), fetcher).unwrap();
-        let installed = store
+        let driver = store
             .install(InstallRequest {
-                milestone: Some(114),
+                platform: Some(target),
                 ..Default::default()
             })
             .await
-            .expect("legacy install");
-        assert_eq!(installed.version.to_string(), version);
+            .expect("stable install");
+        assert_eq!(driver.platform, target);
+        assert_eq!(driver.version.to_string(), version);
     }
 }

@@ -326,38 +326,21 @@ fn git_command(root: &Path, args: &[String]) -> Command {
 }
 
 pub(crate) async fn run_git(root: &Path, action: &str, args: Vec<String>) -> NovaResult<GitResult> {
-    let mut child = git_command(root, &args)
-        .spawn()
-        .map_err(|_| NovaError::InvalidInput("Git executable unavailable".into()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| NovaError::InvalidInput("Git stdout unavailable".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| NovaError::InvalidInput("Git stderr unavailable".into()))?;
-    let captured = tokio::time::timeout(GIT_TIMEOUT, async {
-        tokio::join!(
-            crate::process_output::read_bounded(stdout, MAX_OUTPUT),
-            crate::process_output::read_bounded(stderr, MAX_OUTPUT),
-            child.wait()
-        )
-    })
-    .await;
-
-    let (out_result, err_result, status_result) = match captured {
-        Ok(result) => result,
-        Err(_) => {
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-            return Err(NovaError::InvalidInput("Git operation timed out".into()));
-        }
-    };
-    let (out, out_truncated) = out_result.map_err(NovaError::Io)?;
-    let (_err, err_truncated) = err_result.map_err(NovaError::Io)?;
-    let exit_code = status_result?.code().unwrap_or(-1);
-    if out_truncated || err_truncated {
+    let captured =
+        match crate::process_output::capture(git_command(root, &args), GIT_TIMEOUT, MAX_OUTPUT)
+            .await
+        {
+            Ok(value) => value,
+            Err(crate::process_output::CaptureError::Timeout) => {
+                return Err(NovaError::InvalidInput("Git operation timed out".into()));
+            }
+            Err(crate::process_output::CaptureError::Io(error)) => {
+                return Err(NovaError::Io(error));
+            }
+        };
+    let out = captured.stdout;
+    let exit_code = captured.status.code().unwrap_or(-1);
+    if captured.truncated {
         return Err(NovaError::TooLarge(MAX_OUTPUT));
     }
     if exit_code != 0 {

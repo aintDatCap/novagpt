@@ -19,7 +19,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU16, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -76,6 +76,7 @@ struct Inner {
     session: RwLock<Option<super::WebDriverSession>>,
     lifecycle: Mutex<()>,
     epoch: AtomicU64,
+    stopped: AtomicBool,
     driver: InstalledDriver,
     chrome_version: ChromeVersion,
     debug_port: AtomicU16,
@@ -171,6 +172,7 @@ impl UndetectedChrome {
                 session: RwLock::new(Some(session)),
                 lifecycle: Mutex::new(()),
                 epoch: AtomicU64::new(1),
+                stopped: AtomicBool::new(false),
                 driver,
                 chrome_version,
                 debug_port: AtomicU16::new(debug_port),
@@ -247,6 +249,7 @@ impl UndetectedChrome {
     /// navigation, input or submission. The caller must re-find its tab and
     /// decide whether its last action was idempotent.
     pub async fn ensure_session(&self) -> Result<super::WebDriverSession, UpstreamError> {
+        let epoch = self.epoch();
         if let Ok(session) = self.session().await {
             match session.handles().await {
                 Ok(_) => return Ok(session),
@@ -254,7 +257,7 @@ impl UndetectedChrome {
                 Err(error) => return Err(error),
             }
         }
-        self.reconnect().await?;
+        self.reconnect_if_epoch(epoch).await?;
         self.session().await
     }
 
@@ -262,6 +265,10 @@ impl UndetectedChrome {
     /// WebDriver window handle; commands are serialized per session and always
     /// switch to the caller's handle first.
     pub async fn new_tab(&self, url: &str) -> Result<super::WebDriverTab, UpstreamError> {
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(UpstreamError::Cancelled);
+        }
         let tab = self.session().await?.new_tab().await?;
         if !url.is_empty()
             && let Err(error) = tab.goto(url).await
@@ -289,7 +296,28 @@ impl UndetectedChrome {
     /// input, or prompt is replayed. A caller must re-find its tab and decide
     /// whether its last action was idempotent.
     pub async fn reconnect(&self) -> Result<u64, UpstreamError> {
+        self.reconnect_if_epoch(self.epoch()).await
+    }
+
+    /// Coalesce concurrent recovery requests for a failed generation. A
+    /// failed recovery still advances the generation; no stale request can
+    /// restart a newer session, nor can a stopped owner be resurrected.
+    pub async fn reconnect_if_epoch(&self, expected: u64) -> Result<u64, UpstreamError> {
         let _lifecycle = self.inner.lifecycle.lock().await;
+        if self.inner.stopped.load(Ordering::Acquire) {
+            return Err(UpstreamError::Cancelled);
+        }
+        if self.epoch() != expected {
+            return if self
+                .session()
+                .await
+                .is_ok_and(|session| !session.is_closed())
+            {
+                Ok(self.epoch())
+            } else {
+                Err(UpstreamError::SessionExpired)
+            };
+        }
         // Advance the epoch before changing any state: a failed reconnect
         // still invalidates the old session/tabs and must be observable.
         let epoch = self.inner.epoch.fetch_add(1, Ordering::AcqRel) + 1;
@@ -392,7 +420,11 @@ impl UndetectedChrome {
     /// the owned Chrome. Idempotent.
     pub async fn shutdown(&self) {
         let _lifecycle = self.inner.lifecycle.lock().await;
-        self.inner.epoch.fetch_add(1, Ordering::AcqRel);
+        // A cancelled shutdown must be resumable: terminal admission is
+        // permanent, but later callers still drain any remaining resources.
+        if !self.inner.stopped.swap(true, Ordering::AcqRel) {
+            self.inner.epoch.fetch_add(1, Ordering::AcqRel);
+        }
         if let Some(session) = self.inner.session.write().await.take() {
             let _ = session.close().await;
         }
@@ -423,6 +455,7 @@ impl UndetectedChrome {
                 session: RwLock::new(Some(session)),
                 lifecycle: Mutex::new(()),
                 epoch: AtomicU64::new(1),
+                stopped: AtomicBool::new(false),
                 driver: InstalledDriver {
                     path: placeholder,
                     version: ChromeVersion::new(156, 0, 0, 0),

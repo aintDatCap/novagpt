@@ -264,7 +264,8 @@ impl App {
             input: String::new(),
             input_error: None,
             chrome_valid: Some(
-                crate::chrome::discover(settings.chrome_executable.as_deref()).is_ok(),
+                crate::server_runtime::discover_chrome(None, settings.chrome_executable.as_deref())
+                    .is_ok(),
             ),
             auth_state: AuthState::NotVerified,
             yes: false,
@@ -915,7 +916,8 @@ impl App {
                 }
                 let path = (!value.is_empty()).then(|| PathBuf::from(value));
                 self.draft.chrome_executable = path.clone();
-                self.chrome_valid = Some(crate::chrome::discover(path.as_deref()).is_ok());
+                self.chrome_valid =
+                    Some(crate::server_runtime::discover_chrome(None, path.as_deref()).is_ok());
                 self.modal = None;
                 self.input.clear();
                 return path.map(Effect::ValidateChrome);
@@ -1020,8 +1022,13 @@ impl App {
             }
             2 => {
                 self.draft.browser_enabled = !self.draft.browser_enabled;
-                self.chrome_valid =
-                    Some(crate::chrome::discover(self.draft.chrome_executable.as_deref()).is_ok());
+                self.chrome_valid = Some(
+                    crate::server_runtime::discover_chrome(
+                        None,
+                        self.draft.chrome_executable.as_deref(),
+                    )
+                    .is_ok(),
+                );
                 self.log_localized(Level::Info, i18n::Messages::browser_setting_changed);
             }
             3 => self.start_edit(Field::Chrome),
@@ -1140,8 +1147,13 @@ impl App {
             }
             Confirm::Discard => {
                 self.draft = self.persisted.clone();
-                self.chrome_valid =
-                    Some(crate::chrome::discover(self.draft.chrome_executable.as_deref()).is_ok());
+                self.chrome_valid = Some(
+                    crate::server_runtime::discover_chrome(
+                        None,
+                        self.draft.chrome_executable.as_deref(),
+                    )
+                    .is_ok(),
+                );
                 self.log_localized(Level::Info, i18n::Messages::changes_discarded);
                 None
             }

@@ -242,7 +242,7 @@ impl UsageProfiler {
         stage: &'static str,
         response_chars: usize,
         failed: bool,
-        repository_id: &str,
+        repository_id: Option<&str>,
     ) {
         if !self.enabled() {
             return;
@@ -255,7 +255,7 @@ impl UsageProfiler {
             task_id: None,
             agent_id: None,
             workflow_id: None,
-            repository_id: Some(repository_id.to_string()),
+            repository_id: repository_id.map(str::to_owned),
             backend_id: "mcp_tool".into(),
             stage: stage.into(),
             started_unix: timestamp,
@@ -344,7 +344,7 @@ mod tests {
     #[test]
     fn disabled_is_no_op_and_does_not_create_files() {
         let store = UsageProfiler::disabled();
-        store.observe_tool("read", 100, false, "repo-1");
+        store.observe_tool("read", 100, false, Some("repo-1"));
         assert_eq!(store.report().totals.calls, 0);
     }
     #[test]
@@ -357,7 +357,7 @@ mod tests {
         }
         let dir = temp.path().join("NovaGPT").join("logs").join("fixture");
         let store = UsageProfiler::persistent(dir.clone()).unwrap();
-        store.observe_tool("read", 123, false, "repo-1");
+        store.observe_tool("read", 123, false, Some("repo-1"));
         assert_eq!(store.report().totals.estimated_output, 31);
         drop(store);
         // The producer has been dropped; the worker channel drains before terminating.
@@ -406,7 +406,7 @@ mod tests {
             let worker_store = store.clone();
             workers.push(std::thread::spawn(move || {
                 for _ in 0..20 {
-                    worker_store.observe_tool("read", 123, false, "repo-1");
+                    worker_store.observe_tool("read", 123, false, Some("repo-1"));
                 }
             }));
         }

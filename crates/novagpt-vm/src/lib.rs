@@ -1,8 +1,16 @@
 //! Opt-in disposable VM management. Never touches other application VM state.
 mod cloud_seed;
+mod guest_ops;
+mod hyperv_forks;
 pub mod image_promotion;
+mod instance_store;
+mod qemu_forks;
+#[cfg(windows)]
+use hyperv_forks::powershell;
+use hyperv_forks::{HypervForkAction, start_hyperv};
 pub mod iso;
 mod libvirt;
+use instance_store::{is_staged_manifest, save_instance};
 pub mod linux_qemu;
 #[cfg(target_os = "linux")]
 mod process_identity;
@@ -620,7 +628,7 @@ impl VmManager {
             qemu_start_ticks: None,
         };
         let setup = (|| -> VmResult<()> {
-            write_json_new(&dir.join("instance.json"), &instance)?;
+            instance_store::create_instance(&dir, &instance)?;
             if image.backend == VmBackend::Qemu {
                 let options = req.linux_options.unwrap_or_default();
                 let config = toml::to_string(&options).map_err(|_| VmError::InvalidData)?;
@@ -675,28 +683,10 @@ impl VmManager {
     /// Inventory of owned forks and explicitly registered persistent domains.
     pub async fn instances(&self) -> VmResult<Vec<VmInstance>> {
         let _serial = self.inner.commands.lock().await;
-        let parent = self.root().join("instances");
-        if fs::canonicalize(&parent)? != parent {
-            return Err(VmError::NotOwned);
-        }
-        let mut ids = Vec::new();
-        for entry in fs::read_dir(&parent)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() || entry.file_type()?.is_symlink() {
-                return Err(VmError::NotOwned);
-            }
-            let name = entry.file_name();
-            let id = name.to_str().ok_or(VmError::NotOwned)?;
-            self.load_instance(id)?;
-            ids.push(id.to_owned());
-            if ids.len() > MAX_REGISTERED_FORKS {
-                return Err(VmError::OutputLimit);
-            }
-        }
-        ids.sort();
-        let mut instances = Vec::with_capacity(ids.len());
-        for id in ids {
-            instances.push(self.status(&id).await?.instance);
+        let owned = self.owned_instances()?;
+        let mut instances = Vec::with_capacity(owned.len());
+        for instance in owned {
+            instances.push(self.status_instance(instance).await?.instance);
         }
         for domain in self.registered_domains()? {
             instances.push(self.libvirt_status(&domain.id).await?.instance);
@@ -708,7 +698,11 @@ impl VmManager {
         if id.starts_with("libvirt-") {
             return self.libvirt_status(id).await;
         }
-        let mut instance = self.load_instance(id)?;
+        self.status_instance(self.load_instance(id)?).await
+    }
+
+    async fn status_instance(&self, mut instance: VmInstance) -> VmResult<VmStatus> {
+        let id = instance.id.as_str();
         if instance.backend == VmBackend::Hyperv {
             instance.state = self.hyperv_fork_state(id, HypervForkAction::Status).await?;
         } else {
@@ -907,80 +901,6 @@ impl VmManager {
         })
     }
 
-    async fn hyperv_fork_state(&self, id: &str, action: HypervForkAction) -> VmResult<VmState> {
-        let disk = self.instance_dir(id).join("disk.vhdx");
-        let meta = disk.symlink_metadata()?;
-        if !meta.is_file() || meta.file_type().is_symlink() || fs::canonicalize(&disk)? != disk {
-            return Err(VmError::NotOwned);
-        }
-        #[cfg(windows)]
-        let disk = windows_hyperv::hyperv_path(&disk)?;
-        #[cfg(not(windows))]
-        let disk = disk.to_str().ok_or(VmError::InvalidData)?.to_owned();
-        let script = hyperv_fork_script(id, &disk, action);
-        let limit = if action == HypervForkAction::Status {
-            15
-        } else {
-            90
-        };
-        let answer = powershell(&script, Duration::from_secs(limit)).await?;
-        Ok(hyperv_state(&answer))
-    }
-
-    async fn stop_hyperv_fork(
-        &self,
-        instance: VmInstance,
-        action: HypervForkAction,
-    ) -> VmResult<VmStatus> {
-        if self.hyperv_fork_state(&instance.id, action).await? != VmState::Stopped {
-            return Err(VmError::CommandFailed);
-        }
-        let stopped = VmInstance {
-            state: VmState::Stopped,
-            qemu_pid: None,
-            qemu_start_ticks: None,
-            ..instance
-        };
-        save_instance(&self.instance_dir(&stopped.id), &stopped)?;
-        Ok(VmStatus {
-            action: "stop",
-            instance: stopped,
-        })
-    }
-
-    async fn start_hyperv_fork(&self, mut instance: VmInstance) -> VmResult<VmStatus> {
-        if self
-            .hyperv_fork_state(&instance.id, HypervForkAction::Status)
-            .await?
-            != VmState::Stopped
-        {
-            return Err(VmError::Busy);
-        }
-        let dir = self.instance_dir(&instance.id);
-        // Reconcile shutdown inside the guest before admission.
-        instance.state = VmState::Stopped;
-        save_instance(&dir, &instance)?;
-        self.check_capacity(instance.cpus, instance.memory_mb, false)?;
-        instance.state = VmState::Starting;
-        save_instance(&dir, &instance)?;
-        let result = self
-            .hyperv_fork_state(&instance.id, HypervForkAction::Start)
-            .await;
-        match result {
-            Ok(VmState::Running) => instance.state = VmState::Running,
-            other => {
-                instance.state = VmState::Failed;
-                save_instance(&dir, &instance)?;
-                return Err(other.err().unwrap_or(VmError::CommandFailed));
-            }
-        }
-        save_instance(&dir, &instance)?;
-        Ok(VmStatus {
-            action: "start",
-            instance,
-        })
-    }
-
     /// Detach approved ISO media only while the owned fork is stopped.
     /// The next start boots from the installed writable disk.
     pub async fn eject_iso(&self, id: &str) -> VmResult<VmStatus> {
@@ -1007,32 +927,7 @@ impl VmManager {
         let _serial = self.inner.commands.lock().await;
         let instance = self.load_instance(id)?;
         if instance.backend == VmBackend::Hyperv {
-            let name = quote_ps(&hyperv_name(id));
-            #[cfg(windows)]
-            let disk = quote_ps(&windows_hyperv::hyperv_path(
-                &self.instance_dir(id).join("disk.vhdx"),
-            )?);
-            #[cfg(not(windows))]
-            let disk = quote_ps(
-                &self
-                    .instance_dir(id)
-                    .join("disk.vhdx")
-                    .display()
-                    .to_string(),
-            );
-            // Never authorize destruction using a display name alone. The
-            // attached VHDX must match the owned instance's exact disk.
-            let script = format!(
-                "$ErrorActionPreference = 'Stop'; \
-                 $vm = Get-VM -Name {name} -ErrorAction Stop; \
-                 $attached = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop); \
-                 if ($attached.Count -ne 1 -or [IO.Path]::GetFullPath($attached[0].Path) -ine [IO.Path]::GetFullPath({disk})) {{ \
-                   throw 'The VM no longer uses its NovaGPT-owned disk' \
-                 }}; \
-                 if ($vm.State -ne 'Off') {{ Stop-VM -VM $vm -TurnOff -Force -ErrorAction Stop }}; \
-                 Remove-VM -VM $vm -Force -ErrorAction Stop"
-            );
-            powershell(&script, Duration::from_secs(90)).await?;
+            self.destroy_hyperv_fork(id).await?;
         } else {
             let owned_child = self.inner.children.lock().await.remove(id);
             if let Some(mut child) = owned_child {
@@ -1098,156 +993,6 @@ impl VmManager {
         })
     }
 
-    #[cfg(unix)]
-    async fn owned_qemu_socket(&self, id: &str, name: &str) -> VmResult<PathBuf> {
-        let instance = self.load_instance(id)?;
-        if instance.backend != VmBackend::Qemu || instance.state != VmState::Running {
-            return Err(VmError::Unsupported(
-                "QEMU guest is not in a managed running state",
-            ));
-        }
-        let locally_owned = {
-            let mut children = self.inner.children.lock().await;
-            match children.get_mut(id) {
-                Some(child) => child.try_wait()?.is_none(),
-                None => false,
-            }
-        };
-        if !locally_owned && !self.verified_orphan(&instance).await? {
-            return Err(VmError::NotOwned);
-        }
-        let dir = self.instance_dir(id);
-        if fs::canonicalize(&dir)? != dir {
-            return Err(VmError::NotOwned);
-        }
-        if !matches!(name, "qga.sock" | "qmp.sock") {
-            return Err(VmError::InvalidData);
-        }
-        let socket = dir.join(name);
-        use std::os::unix::fs::FileTypeExt;
-        if !socket
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_socket())
-        {
-            return Err(VmError::Unsupported("QEMU Guest Agent socket unavailable"));
-        }
-        Ok(socket)
-    }
-
-    #[cfg(unix)]
-    async fn owned_qga_socket(&self, id: &str) -> VmResult<PathBuf> {
-        self.owned_qemu_socket(id, "qga.sock").await
-    }
-
-    #[cfg(unix)]
-    pub async fn desktop_screenshot(&self, id: &str) -> VmResult<qmp::VmScreenshot> {
-        let socket = self.owned_qemu_socket(id, "qmp.sock").await?;
-        let frame = self
-            .instance_dir(id)
-            .join(format!("screen-{}.png", Uuid::new_v4().simple()));
-        let result = qmp::screenshot(id, &socket, &frame).await;
-        if frame
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
-        {
-            let _ = fs::remove_file(frame);
-        }
-        result
-    }
-
-    #[cfg(unix)]
-    pub async fn desktop_keys(&self, id: &str, keys: &[String]) -> VmResult<qmp::VmDesktopAction> {
-        let socket = self.owned_qemu_socket(id, "qmp.sock").await?;
-        qmp::keys(id, &socket, keys).await
-    }
-
-    #[cfg(unix)]
-    pub async fn desktop_pointer(
-        &self,
-        id: &str,
-        x: u16,
-        y: u16,
-        button: Option<&str>,
-    ) -> VmResult<qmp::VmDesktopAction> {
-        let socket = self.owned_qemu_socket(id, "qmp.sock").await?;
-        qmp::pointer(id, &socket, x, y, button).await
-    }
-
-    /// Health is proven with guest-ping, not inferred from a guest-agent socket.
-    pub async fn guest_status_live(&self, id: &str) -> VmResult<VmGuestStatus> {
-        #[cfg(unix)]
-        if self.backend() == VmBackend::Qemu {
-            let result = match self.owned_qga_socket(id).await {
-                Ok(socket) => qga::ping(&socket).await.is_ok(),
-                Err(VmError::NotFound | VmError::InvalidName) => return Err(VmError::NotFound),
-                Err(_) => false,
-            };
-            return Ok(VmGuestStatus {
-                action: "guest_status",
-                id: id.to_owned(),
-                available: result,
-                reason: if result {
-                    "QEMU Guest Agent responded to guest-ping"
-                } else {
-                    "Guest Agent unavailable; install and start qemu-guest-agent inside the VM"
-                }
-                .to_owned(),
-            });
-        }
-        self.guest_status(id)
-    }
-
-    #[cfg(unix)]
-    pub async fn exec_qemu_fork(
-        &self,
-        id: &str,
-        program: &str,
-        args: &[String],
-        timeout_ms: u64,
-    ) -> VmResult<VmExecResult> {
-        let valid_windows = program.len() > 3
-            && program.as_bytes()[0].is_ascii_alphabetic()
-            && program.as_bytes()[1] == b':'
-            && program.as_bytes()[2] == b'\\';
-        if !program.starts_with('/') && !valid_windows {
-            return Err(VmError::InvalidData);
-        }
-        let mut argv = vec![program.to_owned()];
-        argv.extend_from_slice(args);
-        Self::validate_exec(Some(&argv), None, None, Some(timeout_ms))?;
-        let socket = self.owned_qga_socket(id).await?;
-        let result = qga::exec(id, &socket, program, args, timeout_ms).await;
-        if matches!(result, Err(VmError::Timeout)) {
-            // QGA guest-exec cannot be cancelled. Fail closed until explicitly
-            // stopped and inspected; no second command is issued unknowingly.
-            let mut record = self.load_instance(id)?;
-            record.state = VmState::Failed;
-            save_instance(&self.instance_dir(id), &record)?;
-        }
-        result
-    }
-
-    #[cfg(unix)]
-    pub async fn upload_qemu_fork(
-        &self,
-        id: &str,
-        guest_path: &str,
-        data_base64: &str,
-    ) -> VmResult<serde_json::Value> {
-        let socket = self.owned_qga_socket(id).await?;
-        qga::upload(id, &socket, guest_path, data_base64).await
-    }
-
-    #[cfg(unix)]
-    pub async fn download_qemu_fork(
-        &self,
-        id: &str,
-        guest_path: &str,
-    ) -> VmResult<serde_json::Value> {
-        let socket = self.owned_qga_socket(id).await?;
-        qga::download(id, &socket, guest_path).await
-    }
-
     pub fn guest_status(&self, id: &str) -> VmResult<VmGuestStatus> {
         let instance = self.load_instance(id)?;
         let profile = self
@@ -1307,23 +1052,12 @@ impl VmManager {
     /// commands lock and protected across processes by the VM-home lease.
     /// Failed/Starting instances may still own live guests and consume quota.
     fn check_capacity(&self, add_cpus: u8, add_memory_mb: u32, creating: bool) -> VmResult<()> {
-        let mut registered = 0usize;
+        let instances = self.owned_instances()?;
+        let registered = instances.len();
         let mut active = 0usize;
         let mut cpus = 0u32;
         let mut memory = 0u64;
-        let parent = self.root().join("instances");
-        if fs::canonicalize(&parent)? != parent {
-            return Err(VmError::NotOwned);
-        }
-        for entry in fs::read_dir(&parent)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() || entry.file_type()?.is_symlink() {
-                return Err(VmError::NotOwned);
-            }
-            let name = entry.file_name();
-            let id = name.to_str().ok_or(VmError::NotOwned)?;
-            let instance = self.load_instance(id)?;
-            registered = registered.checked_add(1).ok_or(VmError::OutputLimit)?;
+        for instance in instances {
             if instance.state != VmState::Stopped {
                 active = active.checked_add(1).ok_or(VmError::OutputLimit)?;
                 cpus = cpus
@@ -1344,54 +1078,9 @@ impl VmManager {
         Ok(())
     }
 
-    fn load_instance(&self, id: &str) -> VmResult<VmInstance> {
-        validate_id(id)?;
-        let parent = self.root().join("instances");
-        if fs::canonicalize(&parent)? != parent {
-            return Err(VmError::NotOwned);
-        }
-        let dir = self.instance_dir(id);
-        let meta = dir.symlink_metadata().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                VmError::NotFound
-            } else {
-                error.into()
-            }
-        })?;
-        if !meta.is_dir() || meta.file_type().is_symlink() || fs::canonicalize(&dir)? != dir {
-            return Err(VmError::NotOwned);
-        }
-        let file = dir.join("instance.json");
-        let meta = file.symlink_metadata().map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                VmError::NotFound
-            } else {
-                error.into()
-            }
-        })?;
-        if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 16_384 {
-            return Err(VmError::InvalidData);
-        }
-        let data = fs::read(file)?;
-        if data.len() > 16_384 {
-            return Err(VmError::InvalidData);
-        }
-        let instance: VmInstance =
-            serde_json::from_slice(&data).map_err(|_| VmError::InvalidData)?;
-        if instance.id != id || instance.backend != self.inner.backend {
-            return Err(VmError::NotOwned);
-        }
-        validate_image_name(&instance.image)?;
-        resources(instance.cpus, instance.memory_mb)?;
-        Ok(instance)
-    }
     fn remove_owned_instance(&self, id: &str, backend: VmBackend) -> VmResult<()> {
         validate_id(id)?;
-        let parent = self.inner.root.join("instances");
-        if fs::canonicalize(&parent)? != parent {
-            return Err(VmError::NotOwned);
-        }
-        let dir = parent.join(id);
+        let dir = self.instance_parent()?.join(id);
         if fs::canonicalize(&dir)? != dir {
             return Err(VmError::NotOwned);
         }
@@ -1425,7 +1114,9 @@ impl VmManager {
             let socket = false;
             if entry.file_type()?.is_symlink()
                 || !(entry.file_type()?.is_file()
-                    && (files.iter().any(|candidate| name == *candidate) || screen)
+                    && (files.iter().any(|candidate| name == *candidate)
+                        || screen
+                        || name.to_str().is_some_and(is_staged_manifest))
                     || socket)
             {
                 return Err(VmError::NotOwned);
@@ -1441,269 +1132,6 @@ impl VmManager {
 
     fn instance_dir(&self, id: &str) -> PathBuf {
         self.inner.root.join("instances").join(id)
-    }
-
-    async fn start_qemu(
-        &self,
-        id: &str,
-        source: &Path,
-        overlay: &Path,
-        cpus: u8,
-        memory: u32,
-    ) -> VmResult<()> {
-        let output = run_command(
-            "qemu-img",
-            &[
-                "create".into(),
-                "-f".into(),
-                "qcow2".into(),
-                "-F".into(),
-                "qcow2".into(),
-                "-b".into(),
-                source.display().to_string(),
-                overlay.display().to_string(),
-            ],
-            Duration::from_secs(45),
-        )
-        .await?;
-        if !output.status.success() {
-            return Err(VmError::CommandFailed);
-        }
-        self.launch_qemu(id, overlay, cpus, memory).await
-    }
-
-    fn cleanup_network_listener(&self, id: &str) -> VmResult<()> {
-        for network in self.linux_options(id)?.networks {
-            if let linux_qemu::VmNetwork::IsolatedListen { segment } = network {
-                let socket = linux_qemu::network_socket(&self.instance_dir(id), &segment)?;
-                if let Ok(meta) = socket.symlink_metadata() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::FileTypeExt;
-                        if !meta.file_type().is_socket() {
-                            return Err(VmError::NotOwned);
-                        }
-                        fs::remove_file(socket)?;
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let _ = meta;
-                        return Err(VmError::Unsupported("QEMU network sockets require Unix"));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    async fn running_qemu_identity(&self, id: &str) -> VmResult<(Option<u32>, Option<u64>)> {
-        let pid = {
-            let children = self.inner.children.lock().await;
-            children
-                .get(id)
-                .and_then(Child::id)
-                .ok_or(VmError::NotOwned)?
-        };
-        #[cfg(target_os = "linux")]
-        {
-            let ticks = tokio::task::spawn_blocking(move || process_identity::start_ticks(pid))
-                .await
-                .map_err(|_| VmError::NotOwned)??;
-            Ok((Some(pid), Some(ticks)))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = pid;
-            Ok((None, None))
-        }
-    }
-
-    async fn verified_orphan(&self, instance: &VmInstance) -> VmResult<bool> {
-        #[cfg(target_os = "linux")]
-        {
-            let (Some(pid), Some(ticks)) = (instance.qemu_pid, instance.qemu_start_ticks) else {
-                return Ok(false);
-            };
-            let dir = self.instance_dir(&instance.id);
-            tokio::task::spawn_blocking(move || process_identity::verify(&dir, pid, ticks))
-                .await
-                .map_err(|_| VmError::NotOwned)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = instance;
-            Ok(false)
-        }
-    }
-
-    /// Terminate only an OS-verified survivor of this exact QEMU fork.
-    /// QMP is the control channel; a stored PID alone never authorizes signals.
-    #[cfg(target_os = "linux")]
-    async fn signal_verified_orphan(&self, instance: &VmInstance, graceful: bool) -> VmResult<()> {
-        if !self.verified_orphan(instance).await? {
-            return Err(VmError::NotOwned);
-        }
-        let socket = self.instance_dir(&instance.id).join("qmp.sock");
-        use std::os::unix::fs::FileTypeExt;
-        if !socket
-            .symlink_metadata()
-            .is_ok_and(|metadata| metadata.file_type().is_socket())
-        {
-            return Err(VmError::NotOwned);
-        }
-        // For a quit request, QEMU may close the QMP socket before returning
-        // an acknowledgement. The only success condition is process exit.
-        let command = if graceful {
-            qmp::request_powerdown(&socket).await
-        } else {
-            qmp::request_quit(&socket).await
-        };
-        let start = std::time::Instant::now();
-        loop {
-            if !self.verified_orphan(instance).await? {
-                return Ok(());
-            }
-            if start.elapsed() >= Duration::from_secs(10) {
-                return Err(command.err().unwrap_or(VmError::Timeout));
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
-
-    /// Re-attest the owned QCOW2 overlay before offline inspection, restoration
-    /// or launch. A stopped disk must not be rebased to host-private files.
-    pub(crate) async fn verify_overlay(&self, instance: &VmInstance) -> VmResult<()> {
-        if instance.backend != VmBackend::Qemu {
-            return Err(VmError::Unsupported("QEMU QCOW2 overlay only"));
-        }
-        let approved = self
-            .images()?
-            .images
-            .into_iter()
-            .find(|image| image.name == instance.image)
-            .ok_or(VmError::NotFound)?;
-        let dir = self.instance_dir(&instance.id);
-        if fs::canonicalize(&dir)? != dir {
-            return Err(VmError::NotOwned);
-        }
-        let disk = dir.join("disk.qcow2");
-        let base = self
-            .root()
-            .join("images")
-            .join(&approved.name)
-            .join("base.qcow2");
-        for file in [&disk, &base] {
-            let meta = file.symlink_metadata()?;
-            if !meta.is_file() || meta.file_type().is_symlink() {
-                return Err(VmError::NotOwned);
-            }
-        }
-        let output = run_command(
-            "qemu-img",
-            &[
-                "info".into(),
-                "--output=json".into(),
-                disk.display().to_string(),
-            ],
-            Duration::from_secs(15),
-        )
-        .await?;
-        if !output.status.success() {
-            return Err(VmError::InvalidData);
-        }
-        let info: serde_json::Value =
-            serde_json::from_slice(&output.stdout).map_err(|_| VmError::InvalidData)?;
-        if info["format"].as_str() != Some("qcow2")
-            || info["filename"].as_str() != disk.to_str()
-            || info["backing-filename"].as_str() != base.to_str()
-            || info["full-backing-filename"].as_str() != base.to_str()
-            || info["backing-filename-format"].as_str() != Some("qcow2")
-            || info.get("data-file").is_some()
-            || info["encrypted"].as_bool() == Some(true)
-            || info["format-specific"]["data"]["corrupt"].as_bool() == Some(true)
-        {
-            return Err(VmError::InvalidData);
-        }
-        Ok(())
-    }
-
-    fn linux_options(&self, id: &str) -> VmResult<linux_qemu::LinuxVmOptions> {
-        let file = self.instance_dir(id).join("vm.toml");
-        if !file.exists() {
-            return Ok(linux_qemu::LinuxVmOptions::default());
-        }
-        if file.symlink_metadata()?.file_type().is_symlink() {
-            return Err(VmError::NotOwned);
-        }
-        let bytes = fs::read(file)?;
-        if bytes.len() > 8_192 {
-            return Err(VmError::OutputLimit);
-        }
-        let text = std::str::from_utf8(&bytes).map_err(|_| VmError::InvalidData)?;
-        toml::from_str(text).map_err(|_| VmError::InvalidData)
-    }
-
-    async fn launch_qemu(&self, id: &str, overlay: &Path, cpus: u8, memory: u32) -> VmResult<()> {
-        let dir = self.instance_dir(id);
-        let options = self.linux_options(id)?;
-        let instance = self.load_instance(id)?;
-        let profile = self
-            .images()?
-            .images
-            .into_iter()
-            .find(|image| image.name == instance.image)
-            .ok_or(VmError::NotFound)?
-            .boot_profile;
-        let iso = match instance.installer_iso.as_deref() {
-            Some(name) => Some(self.verified_iso(name).await?),
-            None => None,
-        };
-        // Remove only known stale, owned Unix sockets from a previously stopped fork.
-        for name in ["qmp.sock", "qga.sock", "display.sock"] {
-            let file = dir.join(name);
-            if let Ok(meta) = file.symlink_metadata() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::FileTypeExt;
-                    if !meta.file_type().is_socket() {
-                        return Err(VmError::NotOwned);
-                    }
-                    fs::remove_file(&file)?;
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = meta;
-                    return Err(VmError::Unsupported("QEMU managed sockets require Unix"));
-                }
-            }
-        }
-        let args = linux_qemu::build_command(
-            &dir,
-            overlay,
-            iso.as_deref(),
-            cpus,
-            memory,
-            profile,
-            &options,
-        )?;
-        let mut child = Command::new("qemu-system-x86_64")
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(false)
-            .spawn()?;
-        // Do not report a guest as started if QEMU immediately rejects its arguments.
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if child.try_wait()?.is_some() {
-            return Err(VmError::CommandFailed);
-        }
-        self.inner
-            .children
-            .lock()
-            .await
-            .insert(id.to_owned(), child);
-        Ok(())
     }
 }
 
@@ -1787,225 +1215,75 @@ fn write_bytes_new(path: &Path, data: &[u8]) -> VmResult<()> {
     file.sync_all()?;
     Ok(())
 }
-fn save_instance(dir: &Path, instance: &VmInstance) -> VmResult<()> {
-    let bytes = serde_json::to_vec(instance).map_err(|_| VmError::InvalidData)?;
-    let path = dir.join("instance.json");
-    let pending = dir.join("instance.next");
-    fs::write(&pending, bytes)?;
-    fs::rename(pending, path)?;
-    Ok(())
-}
-fn quote_ps(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-fn hyperv_name(id: &str) -> String {
-    format!("NovaGPT-{id}")
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HypervForkAction {
-    Status,
-    Start,
-    Stop,
-    #[cfg(any(not(unix), test))]
-    GracefulStop,
-}
-
-fn hyperv_fork_script(id: &str, disk: &str, action: HypervForkAction) -> String {
-    let name = quote_ps(&hyperv_name(id));
-    let disk = quote_ps(disk);
-    let command = match action {
-        HypervForkAction::Status => "",
-        HypervForkAction::Start => {
-            "if ($vm.State -ne 'Off') { throw 'VM is not off' }; Start-VM -VM $vm -ErrorAction Stop | Out-Null;"
-        }
-        HypervForkAction::Stop => {
-            "if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force -ErrorAction Stop | Out-Null };"
-        }
-        #[cfg(any(not(unix), test))]
-        HypervForkAction::GracefulStop => {
-            "if ($vm.State -ne 'Running' -and $vm.State -ne 'Off') { throw 'VM is not running' }; if ($vm.State -eq 'Running') { Stop-VM -VM $vm -Confirm:$false -ErrorAction Stop | Out-Null };"
-        }
-    };
-    format!(
-        "$ErrorActionPreference = 'Stop'; \
-         $candidates = @(Get-VM -Name {name} -ErrorAction Stop); \
-         if ($candidates.Count -ne 1 -or $candidates[0].Name -ine {name}) {{ throw 'VM identity is ambiguous' }}; \
-         $vm = $candidates[0]; \
-         $attached = @(Get-VMHardDiskDrive -VM $vm -ErrorAction Stop); \
-         if ($attached.Count -ne 1 -or [IO.Path]::GetFullPath($attached[0].Path) -ine [IO.Path]::GetFullPath({disk})) {{ \
-           throw 'The VM no longer uses its NovaGPT-owned disk' \
-         }}; \
-         {command} \
-         (Get-VM -Id $vm.Id -ErrorAction Stop).State.ToString()"
-    )
-}
-
-fn hyperv_state(answer: &str) -> VmState {
-    match answer.trim() {
-        "Running" => VmState::Running,
-        "Off" => VmState::Stopped,
-        "Starting" => VmState::Starting,
-        _ => VmState::Failed,
+// Bound both child pipes before allocation, not after Command::output.
+async fn read_command_pipe(mut pipe: impl tokio::io::AsyncRead + Unpin) -> VmResult<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    (&mut pipe)
+        .take((MAX_COMMAND_OUTPUT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    if bytes.len() > MAX_COMMAND_OUTPUT {
+        return Err(VmError::OutputLimit);
     }
+    Ok(bytes)
 }
 
-async fn start_hyperv(
-    id: &str,
-    source: &Path,
-    overlay: &Path,
-    cpus: u8,
-    memory: u32,
-    boot_profile: VmBootProfile,
-) -> VmResult<()> {
-    let name = quote_ps(&hyperv_name(id));
-    #[cfg(windows)]
-    let src = quote_ps(&windows_hyperv::hyperv_path(source)?);
-    #[cfg(not(windows))]
-    let src = quote_ps(&source.display().to_string());
-    #[cfg(windows)]
-    let dest = quote_ps(&windows_hyperv::hyperv_path(overlay)?);
-    #[cfg(not(windows))]
-    let dest = quote_ps(&overlay.display().to_string());
-    let mut script = format!(
-        "$ErrorActionPreference = 'Stop'; \
-         if (Get-VM -Name {name} -ErrorAction SilentlyContinue) {{ throw 'VM already exists' }}; \
-         New-VHD -Path {dest} -ParentPath {src} -Differencing -ErrorAction Stop | Out-Null; \
-         New-VM -Name {name} -Generation 2 -VHDPath {dest} -MemoryStartupBytes {}MB -ErrorAction Stop | Out-Null; \
-         Set-VMProcessor -VMName {name} -Count {cpus} -ErrorAction Stop; \
-         Set-VMMemory -VMName {name} -DynamicMemoryEnabled $false -StartupBytes {}MB -ErrorAction Stop; \
-         Set-VM -Name {name} -AutomaticStartAction Nothing -AutomaticCheckpointsEnabled $false -ErrorAction Stop; ",
-        memory, memory
-    );
-    match boot_profile {
-        VmBootProfile::WindowsUefi => script.push_str(&format!(
-            "Set-VMFirmware -VMName {name} -EnableSecureBoot On -SecureBootTemplate 'MicrosoftWindows' -ErrorAction Stop; \
-             Set-VMKeyProtector -VMName {name} -NewLocalKeyProtector -ErrorAction Stop; \
-             Enable-VMTPM -VMName {name} -ErrorAction Stop; "
-        )),
-        VmBootProfile::LinuxUefi => script.push_str(&format!(
-            "Set-VMFirmware -VMName {name} -EnableSecureBoot Off -ErrorAction Stop; "
-        )),
-        VmBootProfile::Legacy => {}
-    }
-    script.push_str(&format!("Start-VM -Name {name} -ErrorAction Stop"));
-    powershell(&script, Duration::from_secs(90))
-        .await
-        .map(|_| ())
-}
-
-// PowerShell error records can contain scripts, credentials and host paths.
-// Never forward raw messages or arbitrary identifiers; emit fixed labels only.
-fn powershell_error_category(stderr: &[u8]) -> &'static str {
-    let bounded = &stderr[..stderr.len().min(MAX_COMMAND_OUTPUT)];
-    let text = String::from_utf8_lossy(bounded);
-    for line in text.lines() {
-        let line = line.trim_start();
-        let Some(record) = line
-            .strip_prefix("+ CategoryInfo")
-            .or_else(|| line.strip_prefix("CategoryInfo"))
-        else {
-            continue;
-        };
-        let Some((_, detail)) = record.split_once(':') else {
-            continue;
-        };
-        let category = detail.split(':').next().unwrap_or_default().trim();
-        match category {
-            "PermissionDenied" => return "PermissionDenied",
-            "SecurityError" => return "SecurityError",
-            "ObjectNotFound" => return "ObjectNotFound",
-            "ResourceUnavailable" => return "ResourceUnavailable",
-            "ResourceBusy" => return "ResourceBusy",
-            "ResourceExists" => return "ResourceExists",
-            "InvalidArgument" => return "InvalidArgument",
-            "InvalidOperation" => return "InvalidOperation",
-            "OperationStopped" => return "OperationStopped",
-            "NotInstalled" => return "NotInstalled",
-            "NotSpecified" => return "NotSpecified",
-            _ => {}
-        }
-    }
-    "Unclassified"
-}
-
-fn powershell_failure(exit_code: Option<i32>, stderr: &[u8]) -> VmError {
-    VmError::PowerShellFailed {
-        exit_code,
-        category: powershell_error_category(stderr),
-    }
-}
-
-async fn powershell(script: &str, timeout_duration: Duration) -> VmResult<String> {
-    let output = run_command(
-        "powershell.exe",
-        &[
-            "-NoProfile".into(),
-            "-NonInteractive".into(),
-            "-Command".into(),
-            script.into(),
-        ],
-        timeout_duration,
-    )
-    .await
-    .map_err(|error| match error {
-        VmError::Io(error) => VmError::PowerShellUnavailable(error.kind()),
-        other => other,
-    })?;
-    if !output.status.success() {
-        return Err(powershell_failure(output.status.code(), &output.stderr));
-    }
-    String::from_utf8(output.stdout).map_err(|_| VmError::InvalidData)
-}
 async fn run_command(
     program: &str,
     args: &[String],
     limit: Duration,
 ) -> VmResult<std::process::Output> {
-    let mut command = Command::new(program);
-    command.args(args).stdin(Stdio::null()).kill_on_drop(true);
-    let output = timeout(limit, command.output())
-        .await
-        .map_err(|_| VmError::Timeout)??;
-    if output.stdout.len() > MAX_COMMAND_OUTPUT || output.stderr.len() > MAX_COMMAND_OUTPUT {
-        return Err(VmError::OutputLimit);
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or(VmError::InvalidData)?;
+    let stderr = child.stderr.take().ok_or(VmError::InvalidData)?;
+    let result = timeout(limit, async {
+        let (stdout, stderr) =
+            tokio::try_join!(read_command_pipe(stdout), read_command_pipe(stderr))?;
+        let status = child.wait().await?;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    })
+    .await;
+    match result {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(error)) => {
+            let _ = child.kill().await;
+            Err(error)
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            Err(VmError::Timeout)
+        }
     }
-    Ok(output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn hyperv_fork_actions_require_owned_disk_and_distinguish_shutdown() {
-        let disk = r"C:\owned\disk.vhdx";
-        for action in [
-            HypervForkAction::Status,
-            HypervForkAction::Start,
-            HypervForkAction::Stop,
-            HypervForkAction::GracefulStop,
-        ] {
-            let script = hyperv_fork_script("vm-0123456789abcdef", disk, action);
-            assert!(script.contains("$candidates.Count -ne 1"));
-            assert!(script.contains("Get-VMHardDiskDrive -VM $vm"));
-            assert!(script.contains("$attached.Count -ne 1"));
-            assert!(script.contains(disk));
-            assert!(script.contains("Get-VM -Id $vm.Id"));
-            if action == HypervForkAction::GracefulStop {
-                assert!(script.contains("Stop-VM -VM $vm -Confirm:$false"));
-                assert!(!script.contains("-Force"));
-                assert!(!script.contains("-TurnOff"));
-            }
-            if action == HypervForkAction::Stop {
-                assert!(script.contains("-TurnOff -Force"));
-            }
-        }
-        assert_eq!(hyperv_state("Running\r\n"), VmState::Running);
-        assert_eq!(hyperv_state("Off"), VmState::Stopped);
-        assert_eq!(hyperv_state("Starting"), VmState::Starting);
-        assert_eq!(hyperv_state("Paused"), VmState::Failed);
-        assert_eq!(hyperv_state("Saved"), VmState::Failed);
-        assert_eq!(hyperv_state("unexpected"), VmState::Failed);
+    #[tokio::test]
+    async fn command_pipe_limit_is_enforced_during_read() {
+        let bytes = vec![b'x'; MAX_COMMAND_OUTPUT + 2];
+        assert!(matches!(
+            read_command_pipe(bytes.as_slice()).await,
+            Err(VmError::OutputLimit)
+        ));
+        assert_eq!(
+            read_command_pipe(&bytes[..MAX_COMMAND_OUTPUT])
+                .await
+                .unwrap()
+                .len(),
+            MAX_COMMAND_OUTPUT
+        );
     }
 
     #[tokio::test]
@@ -2241,38 +1519,6 @@ mod tests {
             manager.check_capacity(1, 512, true),
             Err(VmError::InvalidName)
         ));
-    }
-
-    #[test]
-    fn powershell_failure_reports_only_fixed_category_and_exit_code() {
-        let stderr = b"secret-script --password SECRET\n\x1b[31mC:\\private\\disk.vhdx\n    + CategoryInfo : PermissionDenied: (SECRET:String) [], Exception\n    + FullyQualifiedErrorId : SECRET";
-        let error = powershell_failure(Some(1), stderr);
-        assert!(matches!(
-            &error,
-            VmError::PowerShellFailed {
-                exit_code: Some(1),
-                category: "PermissionDenied",
-            }
-        ));
-        for message in [error.to_string(), format!("{error:?}")] {
-            assert!(message.contains("PermissionDenied"));
-            assert!(message.contains("Some(1)"));
-            assert!(!message.contains("SECRET"));
-            assert!(!message.contains("secret-script"));
-            assert!(!message.contains("private"));
-            assert!(!message.contains('\x1b'));
-        }
-        let unknown = powershell_failure(None, b"+ CategoryInfo : SECRET: arbitrary\xff");
-        assert!(matches!(
-            unknown,
-            VmError::PowerShellFailed {
-                exit_code: None,
-                category: "Unclassified",
-            }
-        ));
-        let mut oversized = vec![b'x'; MAX_COMMAND_OUTPUT];
-        oversized.extend_from_slice(b"\n+ CategoryInfo : SecurityError: hidden");
-        assert_eq!(powershell_error_category(&oversized), "Unclassified");
     }
 
     #[cfg(windows)]

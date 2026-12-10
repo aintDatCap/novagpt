@@ -1,4 +1,4 @@
-//! Chrome for Testing and legacy ChromeDriver release metadata.
+//! Chrome for Testing release metadata.
 //!
 //! Endpoint layout and JSON field names are documented public interfaces:
 //! <https://googlechromelabs.github.io/chrome-for-testing/> and
@@ -13,7 +13,7 @@ use serde_json::Value;
 pub const CFT_STABLE_URL: &str = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
 pub const CFT_MILESTONES_URL: &str = "https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone-with-downloads.json";
 pub const CFT_DOWNLOAD_BASE: &str = "https://storage.googleapis.com/chrome-for-testing-public";
-pub const LEGACY_RELEASE_BASE: &str = "https://chromedriver.storage.googleapis.com";
+pub const MIN_SUPPORTED_MILESTONE: u32 = 115;
 
 const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 
@@ -21,7 +21,6 @@ const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 pub struct DriverRelease {
     pub version: ChromeVersion,
     pub url: String,
-    pub legacy: bool,
 }
 
 /// Resolve the current Stable Chrome version. Upstream uses this when no
@@ -56,21 +55,6 @@ pub fn parse_milestone(manifest: &[u8], milestone: u32) -> Result<ChromeVersion,
     Ok(version)
 }
 
-/// Parse the plain-text response body from `LATEST_RELEASE_<milestone>`.
-pub fn parse_legacy_release(body: &[u8], milestone: u32) -> Result<ChromeVersion, UpstreamError> {
-    if body.is_empty() || body.len() > 256 || milestone == 0 {
-        return Err(UpstreamError::Manifest);
-    }
-    let version: ChromeVersion = std::str::from_utf8(body)
-        .map_err(|_| UpstreamError::Manifest)?
-        .trim()
-        .parse()?;
-    if version.milestone() != milestone || !version.uses_legacy_layout() {
-        return Err(UpstreamError::VersionMismatch);
-    }
-    Ok(version)
-}
-
 pub fn cft_download_url(version: ChromeVersion, platform: Platform) -> String {
     format!(
         "{CFT_DOWNLOAD_BASE}/{version}/{platform}/chromedriver-{platform}.zip",
@@ -78,46 +62,20 @@ pub fn cft_download_url(version: ChromeVersion, platform: Platform) -> String {
     )
 }
 
-pub fn legacy_release_url(milestone: u32) -> String {
-    format!("{LEGACY_RELEASE_BASE}/LATEST_RELEASE_{milestone}")
-}
-
-pub fn legacy_download_url(version: ChromeVersion, platform: Platform) -> String {
-    format!(
-        "{LEGACY_RELEASE_BASE}/{version}/chromedriver_{}.zip",
-        platform.legacy_name()
-    )
-}
-
-/// The archive entry that must contain the executable, and the expected
-/// archive layout for the requested release.
-pub fn archive_binary_path(version: ChromeVersion, platform: Platform) -> String {
-    if version.uses_legacy_layout() {
-        platform.legacy_archive_binary_path().to_owned()
-    } else {
-        platform.archive_binary_path()
-    }
-}
-
 pub fn release_for(
     version: ChromeVersion,
     platform: Platform,
 ) -> Result<DriverRelease, UpstreamError> {
-    if version.major == 0 {
+    if version.milestone() < MIN_SUPPORTED_MILESTONE {
         return Err(UpstreamError::Manifest);
     }
     Ok(DriverRelease {
         version,
-        url: if version.uses_legacy_layout() {
-            legacy_download_url(version, platform)
-        } else {
-            cft_download_url(version, platform)
-        },
-        legacy: version.uses_legacy_layout(),
+        url: cft_download_url(version, platform),
     })
 }
 
-/// Validate that a URL is one of the two ChromeDriver distribution hosts over
+/// Validate that a URL is an approved Chrome for Testing distribution host over
 /// HTTPS. Download code additionally refuses redirects, so a compromised or
 /// misconfigured manifest cannot redirect an executable fetch elsewhere.
 pub fn allowed_fetch_url(url: &str) -> bool {
@@ -149,10 +107,8 @@ pub fn allowed_download_url(url: &str) -> bool {
     {
         return false;
     }
-    matches!(
-        parsed.host_str(),
-        Some("storage.googleapis.com" | "chromedriver.storage.googleapis.com")
-    )
+    parsed.host_str() == Some("storage.googleapis.com")
+        && parsed.path().starts_with("/chrome-for-testing-public/")
 }
 
 #[cfg(test)]
@@ -191,20 +147,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_release_text_is_strict() {
+    fn releases_before_chrome_for_testing_are_rejected() {
         assert_eq!(
-            parse_legacy_release(b"114.0.5735.90\n", 114).expect("legacy"),
-            ChromeVersion::new(114, 0, 5735, 90)
+            release_for(ChromeVersion::new(114, 0, 5735, 90), Platform::Linux64),
+            Err(UpstreamError::Manifest)
         );
-        assert_eq!(
-            parse_legacy_release(b"114.0.5735.90", 115),
-            Err(UpstreamError::VersionMismatch)
-        );
-        assert_eq!(
-            parse_legacy_release(b"115.0.0.0", 115),
-            Err(UpstreamError::VersionMismatch)
-        );
-        assert_eq!(parse_legacy_release(b"", 114), Err(UpstreamError::Manifest));
+        assert!(release_for(ChromeVersion::new(115, 0, 0, 0), Platform::Linux64).is_ok());
     }
 
     #[test]
@@ -215,15 +163,11 @@ mod tests {
             "https://storage.googleapis.com/chrome-for-testing-public/156.0.8078.80/linux64/chromedriver-linux64.zip"
         );
         assert!(allowed_download_url(&modern));
-        let legacy = legacy_download_url(ChromeVersion::new(114, 0, 5735, 90), Platform::Linux64);
-        assert_eq!(
-            legacy,
-            "https://chromedriver.storage.googleapis.com/114.0.5735.90/chromedriver_linux64.zip"
-        );
-        assert!(allowed_download_url(&legacy));
         for denied in [
             "http://storage.googleapis.com/chrome-for-testing-public/1/linux64/x.zip",
             "https://evil.example/chromedriver.zip",
+            "https://chromedriver.storage.googleapis.com/114.0.5735.90/chromedriver_linux64.zip",
+            "https://storage.googleapis.com/unrelated-bucket/chromedriver.zip",
             "https://user:pass@storage.googleapis.com/x.zip",
             "https://storage.googleapis.com/x.zip?redirect=evil",
             "https://storage.googleapis.com.evil.example/x.zip",
@@ -239,13 +183,5 @@ mod tests {
         assert!(!allowed_fetch_url(
             "https://googlechromelabs.github.io/chrome-for-testing/evil.txt"
         ));
-        assert_eq!(
-            archive_binary_path(ChromeVersion::new(156, 0, 0, 0), Platform::Win64),
-            "chromedriver-win64/chromedriver.exe"
-        );
-        assert_eq!(
-            archive_binary_path(ChromeVersion::new(114, 0, 0, 0), Platform::Linux64),
-            "chromedriver"
-        );
     }
 }

@@ -4,10 +4,7 @@ use crate::{NovaError, NovaResult, WorkspaceRegistry};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
-    io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -195,39 +192,12 @@ fn commit_import(
         .into_owned();
     state.with_write_lock(&path, || {
         state.resolve(request.workspace_id.as_deref(), &request.destination, true)?;
-        if path.exists() && !request.overwrite {
-            return Err(NovaError::InvalidInput(
-                "Attachment destination already exists".into(),
-            ));
-        }
-        let parent = path.parent().ok_or(NovaError::OutsideAllowedRoot)?;
-        if !parent.is_dir() {
-            return Err(NovaError::InvalidInput(
-                "Attachment destination parent does not exist".into(),
-            ));
-        }
-        // Create a unique sibling and only rename after flushing. A failed hash check
-        // never opens the destination; Windows atomic overwrite semantics remain unverified.
-        let temp_path = unique_sibling(parent)?;
-        let outcome = (|| {
-            let mut output = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp_path)?;
-            output.write_all(bytes)?;
-            output.sync_all()?;
-            if path.exists() && !request.overwrite {
-                return Err(NovaError::InvalidInput(
-                    "Attachment destination exists".into(),
-                ));
-            }
-            fs::rename(&temp_path, &path)?;
-            Ok(())
-        })();
-        if outcome.is_err() {
-            let _ = fs::remove_file(&temp_path);
-        }
-        outcome?;
+        state.guarded_publish(
+            request.workspace_id.as_deref(),
+            &path,
+            bytes,
+            request.overwrite,
+        )?;
         Ok(ImportResult {
             path: relative,
             bytes: bytes.len(),
@@ -240,21 +210,6 @@ fn commit_import(
             overwritten: request.overwrite,
         })
     })
-}
-
-fn unique_sibling(parent: &Path) -> NovaResult<PathBuf> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    for _ in 0..32 {
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = parent.join(format!(".nova-import-{}-{n}", std::process::id()));
-        if !path.exists() {
-            return Ok(path);
-        }
-    }
-    Err(NovaError::InvalidInput(
-        "Unable to allocate temporary attachment path".into(),
-    ))
 }
 
 impl WorkspaceRegistry {
@@ -277,6 +232,7 @@ impl WorkspaceRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn url_policy_blocks_local_private_and_lookalikes() {
         for candidate in [

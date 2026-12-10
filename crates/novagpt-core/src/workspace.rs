@@ -172,6 +172,13 @@ impl WorkspaceRegistry {
         let root = PathBuf::from(ws.root);
         let input = if input.is_empty() { "." } else { input };
         let path = Path::new(input);
+        #[cfg(windows)]
+        if (!path.is_absolute()
+            && (path.has_root() || matches!(path.components().next(), Some(Component::Prefix(_)))))
+            || unsafe_windows_components(path)
+        {
+            return Err(NovaError::BlockedPath);
+        }
         let target = lexical_clean(if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -196,6 +203,19 @@ impl WorkspaceRegistry {
         if !resolved_ancestor.starts_with(&root) {
             return Err(NovaError::OutsideAllowedRoot);
         }
+        // A missing child of an alias to a blocked directory is blocked too.
+        let canonical_candidate = resolved_ancestor.join(
+            target
+                .strip_prefix(ancestor)
+                .map_err(|_| NovaError::OutsideAllowedRoot)?,
+        );
+        if blocked(
+            canonical_candidate
+                .strip_prefix(&root)
+                .map_err(|_| NovaError::OutsideAllowedRoot)?,
+        ) {
+            return Err(NovaError::BlockedPath);
+        }
         if let Ok(real_target) = fs::canonicalize(&target) {
             if !real_target.starts_with(&root) {
                 return Err(NovaError::OutsideAllowedRoot);
@@ -219,7 +239,7 @@ impl WorkspaceRegistry {
 
     // Canonical existing ancestor plus the missing suffix gives aliases the
     // same lock identity, including targets that do not yet exist.
-    fn canonical_target(target: &Path) -> NovaResult<PathBuf> {
+    pub(crate) fn canonical_target(target: &Path) -> NovaResult<PathBuf> {
         let mut ancestor = target;
         while !ancestor.exists() {
             ancestor = ancestor.parent().ok_or(NovaError::OutsideAllowedRoot)?;
@@ -435,6 +455,29 @@ fn lexical_clean(path: PathBuf) -> PathBuf {
         }
     }
     output
+}
+
+#[cfg(windows)]
+fn unsafe_windows_components(path: &Path) -> bool {
+    path.components().any(|component| {
+        let Component::Normal(name) = component else {
+            return false;
+        };
+        let name = name.to_string_lossy();
+        let base = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+        name.ends_with([' ', '.'])
+            || name.contains([':', '<', '>', '|', '?', '*', '"'])
+            || matches!(
+                base.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            || ((base.starts_with("COM") || base.starts_with("LPT"))
+                && base.chars().count() == 4
+                && base
+                    .chars()
+                    .last()
+                    .is_some_and(|c| matches!(c, '1'..='9' | '¹' | '²' | '³')))
+    })
 }
 
 pub(crate) fn blocked(path: &Path) -> bool {

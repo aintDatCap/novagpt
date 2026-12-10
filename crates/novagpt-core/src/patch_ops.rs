@@ -1,9 +1,10 @@
 //! Guarded application of a single ordinary unified diff.
-use crate::{NovaError, NovaResult, WorkspaceRegistry};
+use crate::{FileWriteRequest, NovaError, NovaResult, WorkspaceRegistry};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use std::{
     io::Write,
-    path::Path,
+    path::{Component, Path},
     process::{Command, Stdio},
 };
 
@@ -92,26 +93,30 @@ pub fn patch_target(patch: &str) -> NovaResult<String> {
     }
 }
 
-fn apply(root: &Path, patch: &str, check: bool) -> NovaResult<()> {
-    let mut command = Command::new("git");
-    command
-        .arg("-c")
-        .arg("core.autocrlf=false")
-        .arg("apply")
-        .arg("--whitespace=nowarn");
-    if check {
-        command.arg("--check");
-    }
-    let mut child = command
+fn apply(root: &Path, patch: &str) -> NovaResult<()> {
+    // Git operates solely on the disposable snapshot, never on a live
+    // workspace path that could change between its check and application.
+    let mut input = tempfile::NamedTempFile::new()?;
+    input.write_all(patch.as_bytes())?;
+    input.as_file().sync_all()?;
+    let mut child = Command::new("git")
+        .args([
+            "-c",
+            "core.autocrlf=false",
+            "apply",
+            "--no-index",
+            "--whitespace=nowarn",
+        ])
+        .arg(input.path())
         .current_dir(root)
-        .stdin(Stdio::piped())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| NovaError::InvalidInput("Git executable unavailable".into()))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(patch.as_bytes())?;
-    }
     let start = std::time::Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -127,11 +132,9 @@ fn apply(root: &Path, patch: &str, check: bool) -> NovaResult<()> {
         std::thread::sleep(std::time::Duration::from_millis(10));
     };
     if !status.success() {
-        return Err(NovaError::InvalidInput(if check {
-            "Patch does not apply cleanly; no changes made".into()
-        } else {
-            "Patch application failed; check file before retrying".into()
-        }));
+        return Err(NovaError::InvalidInput(
+            "Patch does not apply cleanly; no changes made".into(),
+        ));
     }
     Ok(())
 }
@@ -139,17 +142,46 @@ fn apply(root: &Path, patch: &str, check: bool) -> NovaResult<()> {
 impl WorkspaceRegistry {
     pub fn apply_unified_patch(&self, id: Option<&str>, patch: &str) -> NovaResult<PatchResult> {
         let relative = patch_target(patch)?;
-        let root = self.workspace(id)?.root;
+        let patch_path = Path::new(&relative);
+        if patch_path.is_absolute()
+            || patch_path
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+        {
+            return Err(NovaError::OutsideAllowedRoot);
+        }
         let target = self.resolve(id, &relative, true)?;
-        self.with_write_lock(&target, || {
-            self.resolve(id, &relative, true)?;
-            apply(Path::new(&root), patch, true)?;
-            apply(Path::new(&root), patch, false)?;
-            Ok(PatchResult {
-                paths: vec![relative],
-                changed: true,
-                bytes: std::fs::metadata(&target)?.len(),
-            })
+        let original = self.guarded_read(id, &target, self.max_write_bytes())?;
+        if original.contains(&0) || std::str::from_utf8(&original).is_err() {
+            return Err(NovaError::InvalidText);
+        }
+        let expected = hex::encode(Sha256::digest(&original));
+        let snapshot = tempfile::tempdir()?;
+        let staged = snapshot.path().join(patch_path);
+        if let Some(parent) = staged.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&staged, &original)?;
+        apply(snapshot.path(), patch)?;
+        let updated = crate::guarded_file::read_bounded(
+            &mut std::fs::File::open(&staged)?,
+            self.max_write_bytes(),
+        )?;
+        if updated.contains(&0) {
+            return Err(NovaError::InvalidText);
+        }
+        let updated = String::from_utf8(updated).map_err(|_| NovaError::InvalidText)?;
+        let receipt = self.write_file(FileWriteRequest {
+            workspace_id: id,
+            path: &relative,
+            content: &updated,
+            expected_sha256: Some(&expected),
+            create_dirs: false,
+        })?;
+        Ok(PatchResult {
+            paths: vec![relative],
+            changed: true,
+            bytes: receipt.bytes as u64,
         })
     }
 }

@@ -98,7 +98,12 @@ impl Controller {
                 let slot = Arc::clone(&self.agent_browser);
                 self.runtime.spawn(async move {
                     let result = async {
-                        let browser = session_browser(&slot, &settings).await?;
+                        let browser_tx = tx.clone();
+                        let browser = tokio::task::spawn_blocking(move || {
+                            session_browser(&slot, &settings, &browser_tx)
+                        })
+                        .await
+                        .map_err(|_| "Browser setup failed".to_string())??;
                         browser.browse_open().await.map_err(|e| e.to_string())?;
                         browser
                             .browse_navigate(&url)
@@ -191,7 +196,10 @@ impl Controller {
                     self.browser_login = Some(self.runtime.spawn(async move {
                         // Chrome discovery checks the filesystem; keep it off Tokio workers.
                         let executable = tokio::task::spawn_blocking(move || {
-                            crate::chrome::discover(config.chrome_executable.as_deref())
+                            crate::server_runtime::discover_chrome(
+                                None,
+                                config.chrome_executable.as_deref(),
+                            )
                         })
                         .await
                         .map_err(|_| BrowserOpenFailure::ChromeMissing)
@@ -389,7 +397,7 @@ impl Controller {
         // A browser already opened for session history owns the dedicated profile.
         // The server must reuse that same handle instead of launching a second
         // Chrome on the same profile, which would fail with ProfileBusy.
-        let existing_browser = self.agent_browser.lock().ok().and_then(|slot| slot.clone());
+        let browser_slot = Arc::clone(&agent_browser);
         let task = self.runtime.spawn(async move {
             if ngrok && !crate::ngrok_install::available().await {
                 let _ = tx.send(OperationEvent::NgrokMissing);
@@ -408,31 +416,7 @@ impl Controller {
                         .map_err(vm_home_error)?)
                 } else { None };
                 let browser = if config.browser_enabled {
-                    let browser = match existing_browser {
-                        // Reuse the session-history browser and the same profile.
-                        Some(browser) => browser,
-                        None => {
-                            let chrome =
-                                crate::chrome::discover(config.chrome_executable.as_deref())
-                                    .map_err(|_| "Chrome is unavailable.")?;
-                            let browser_tx = tx_info.clone();
-                            novagpt_browser::ChatGptBrowser::new(
-                                chrome,
-                                settings::global_dir()
-                                    .map_err(|_| {
-                                        "Global browser directory unavailable".to_string()
-                                    })?
-                                    .join("browser"),
-                            )
-                            .map_err(|_| "Unable to initialize browser.".to_string())?
-                            .with_diagnostic_reporter(move |event| {
-                                let _ = browser_tx.send(OperationEvent::Log(
-                                    Level::Info,
-                                    format!("Browser: {event}"),
-                                ));
-                            })
-                        }
-                    };
+                    let browser = session_browser(&browser_slot, &config, &tx_info)?;
                     browser
                         .set_project_url(config.chatgpt_project_url.as_deref())
                         .map_err(|_| "Invalid ChatGPT project URL.".to_string())?;
@@ -440,79 +424,27 @@ impl Controller {
                 } else {
                     None
                 };
-                let audit = novagpt_mcp::AuditTrail::persistent(
-                    crate::logging::audit_directory(&root)
-                        .map_err(|_| "Invalid audit directory.".to_string())?,
-                )
-                .map_err(|_| "Audit storage unavailable or unsafe.".to_string())?;
-                let usage = if config.usage_profiler_enabled {
-                    novagpt_mcp::UsageProfiler::persistent(
-                        crate::logging::audit_directory(&root)
-                            .map_err(|_| "Invalid usage directory.".to_string())?,
-                    ).map_err(|_| "Usage storage unavailable or unsafe.".to_string())?
-                } else {
-                    novagpt_mcp::UsageProfiler::disabled()
-                };
-                let agents = browser.as_ref().map(|browser| -> Result<_, String> {
-                    let agent_audit = audit.clone();
-                    let agent_usage = usage.clone();
-                    let runtime = session_runtime.clone();
-                    Ok(novagpt_agents::AgentManager::new(
-                        workspaces.clone(),
-                        Arc::new(novagpt_agents::ChatGptBackend::new(browser.clone())),
-                    ).with_history(crate::logging::audit_directory(&root).map_err(|_| "Invalid audit directory.")?.join("agent-history.json")).map_err(|_| "Agent history unavailable or locked.")?.with_diagnostic_reporter(move |id, stage| {
-                        agent_audit.record_agent(stage.audit_name(), stage.is_failure(), id);
-                    })
-                    .with_usage_reporter(move |id, repository_id, input_chars, output_chars, failed| {
-                        agent_usage.observe_model_turn(id, repository_id, input_chars, output_chars, failed);
-                    })
-                    .with_conversation_recorder(move |id, url| {
-                        // Owner-private index only: prompts and replies are never stored.
-                        let id = id.to_owned();
-                        let url = url.to_owned();
-                        runtime.spawn_blocking(move || {
-                            if let Ok(store) = crate::sessions::SessionStore::open_default() {
-                                let _ = store.record(
-                                    crate::sessions::SessionKind::Subagent,
-                                    &id,
-                                    &url,
-                                    None,
-                                );
-                            }
-                        });
-                    }))
-                }).transpose()?;
-                let agents = agents.map(|manager| match &vm {
-                    Some(vm_manager) => manager.with_vm_manager(vm_manager.clone()),
-                    None => manager,
-                });
+                let audit_dir = crate::logging::audit_directory(&root).map_err(|_| "Invalid audit directory.".to_string())?;
+                let extras = crate::server_runtime::RuntimeComponents {
+                    vm, browser, browser_bridge: None, usage_enabled: config.usage_profiler_enabled,
+                }.serve(&workspaces, audit_dir, session_runtime).map_err(|_| "Server metadata storage unavailable or locked.".to_string())?;
                 let resolved = token::resolve()
                     .map_err(|err| format!("HTTP token unavailable: {err}"))?;
                 let _ = tx_info.send(OperationEvent::TokenPresent(resolved.description()));
                 Ok((
                     workspaces,
-                    novagpt_mcp::NovaExtras {
-                        vm,
-                        agents,
-                        browser,
-                        browser_bridge: None,
-                        output_store: novagpt_mcp::OutputStore::default(),
-                        http_public_hostname: None,
-                        audit,
-                        usage,
-                    },
+                    extras,
                     resolved.value,
                 ))
             })
             .await;
             match setup {
                 Ok(Ok((workspaces, mut extras, token))) => {
+                    let owned_browser = extras.browser.clone();
                     if *stop_rx.borrow() {
+                        close_owned_browser(&agent_browser, owned_browser).await;
                         let _ = tx.send(OperationEvent::Server(ServerState::Stopped));
                         return;
-                    }
-                    if let Ok(mut handle) = agent_browser.lock() {
-                        *handle = extras.browser.clone();
                     }
                     if let Ok(mut handle) = active_vm.lock() { *handle = extras.vm.clone(); }
                     let tx_check = tx.clone();
@@ -531,6 +463,7 @@ impl Controller {
                             }
                         }
                     });
+                    let result = {
                     let result: Result<(), Box<dyn std::error::Error>> = if ngrok {
                         let audit = extras.audit.clone();
                         match tokio::net::TcpListener::bind(address).await {
@@ -605,11 +538,11 @@ impl Controller {
                             }
                         }
                     };
+                    result.map_err(|error| error.to_string())
+                    };
                     probe.abort();
                     if let Ok(mut handle) = active_vm.lock() { *handle = None; }
-                    if let Ok(mut handle) = agent_browser.lock() {
-                        *handle = None;
-                    }
+                    close_owned_browser(&agent_browser, owned_browser).await;
                     if let Err(error) = result {
                         let _ = tx.send(OperationEvent::Server(ServerState::Failed));
                         // Only the ngrok startup branch exposes this diagnostic:
@@ -718,31 +651,68 @@ async fn wait_for_stop(mut stop: tokio::sync::watch::Receiver<bool>) {
 
 /// Reuse the server-owned browser when one exists (the same dedicated Chrome
 /// and profile), otherwise create one lazily for session history.
-async fn session_browser(
-    slot: &Arc<Mutex<Option<novagpt_browser::ChatGptBrowser>>>,
+fn session_browser(
+    slot: &Mutex<Option<novagpt_browser::ChatGptBrowser>>,
     settings: &LocalSettings,
+    tx: &UnboundedSender<OperationEvent>,
 ) -> Result<novagpt_browser::ChatGptBrowser, String> {
-    if let Some(existing) = slot.lock().ok().and_then(|guard| guard.clone()) {
-        return Ok(existing);
+    acquire_browser(slot, || {
+        let executable =
+            crate::server_runtime::discover_chrome(None, settings.chrome_executable.as_deref())
+                .map_err(|_| "Chrome is unavailable".to_string())?;
+        let profile = settings::global_dir()
+            .map_err(|_| "Global browser directory unavailable".to_string())?
+            .join("browser");
+        let tx = tx.clone();
+        let browser = novagpt_browser::ChatGptBrowser::new(executable, profile)
+            .map_err(|_| "Unable to initialize browser".to_string())?
+            .with_diagnostic_reporter(move |event| {
+                let _ = tx.send(OperationEvent::Log(
+                    Level::Info,
+                    format!("Browser: {event}"),
+                ));
+            });
+        browser
+            .set_project_url(settings.chatgpt_project_url.as_deref())
+            .map_err(|_| "Invalid ChatGPT project URL".to_string())?;
+
+        Ok(browser)
+    })
+}
+
+fn acquire_browser(
+    slot: &Mutex<Option<novagpt_browser::ChatGptBrowser>>,
+    create: impl FnOnce() -> Result<novagpt_browser::ChatGptBrowser, String>,
+) -> Result<novagpt_browser::ChatGptBrowser, String> {
+    // All production callers use spawn_blocking. Serialize discovery and
+    // publication without performing asynchronous Chrome operations.
+    let mut slot = slot
+        .lock()
+        .map_err(|_| "Browser owner unavailable".to_string())?;
+    if let Some(existing) = slot.as_ref() {
+        return Ok(existing.clone());
     }
-    let override_path = settings.chrome_executable.clone();
-    let executable =
-        tokio::task::spawn_blocking(move || crate::chrome::discover(override_path.as_deref()))
-            .await
-            .map_err(|_| "Chrome discovery failed".to_string())?
-            .map_err(|_| "Chrome is unavailable".to_string())?;
-    let profile = settings::global_dir()
-        .map_err(|_| "Global browser directory unavailable".to_string())?
-        .join("browser");
-    let browser = novagpt_browser::ChatGptBrowser::new(executable, profile)
-        .map_err(|_| "Unable to initialize browser".to_string())?;
-    browser
-        .set_project_url(settings.chatgpt_project_url.as_deref())
-        .map_err(|_| "Invalid ChatGPT project URL".to_string())?;
-    if let Ok(mut handle) = slot.lock() {
-        *handle = Some(browser.clone());
-    }
+    let browser = create()?;
+    *slot = Some(browser.clone());
     Ok(browser)
+}
+
+async fn close_owned_browser(
+    slot: &Mutex<Option<novagpt_browser::ChatGptBrowser>>,
+    browser: Option<novagpt_browser::ChatGptBrowser>,
+) {
+    if let Some(browser) = browser {
+        // The MCP transport normally already shut this owner down. Startup
+        // failures need the same cleanup; keep it bounded on both paths.
+        let _ = tokio::time::timeout(Duration::from_secs(5), browser.shutdown()).await;
+        if let Ok(mut slot) = slot.lock()
+            && slot
+                .as_ref()
+                .is_some_and(|current| current.same_owner(&browser))
+        {
+            *slot = None;
+        }
+    }
 }
 
 impl Drop for Controller {
@@ -803,5 +773,39 @@ mod vm_store_tests {
             b"fixture"
         );
         assert!(!dir.path().join("novagpt-vm-owner").exists());
+    }
+    #[test]
+    fn concurrent_history_and_server_acquisition_create_one_browser_owner() {
+        use std::sync::{
+            Barrier,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let slot = Mutex::new(None);
+        let calls = AtomicUsize::new(0);
+        let barrier = Barrier::new(2);
+        let root = tempfile::tempdir().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        let profile = std::fs::canonicalize(root.path()).unwrap().join("profile");
+        let (first, second) = std::thread::scope(|scope| {
+            let acquire = || {
+                barrier.wait();
+                acquire_browser(&slot, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    novagpt_browser::ChatGptBrowser::with_driver(
+                        &executable,
+                        &profile,
+                        novagpt_browser::managed::DriverChoice::Existing(executable.clone()),
+                    )
+                    .map_err(|e| e.to_string())
+                })
+                .unwrap()
+            };
+            let first = scope.spawn(acquire);
+            let second = acquire();
+            (first.join().unwrap(), second)
+        });
+        assert!(first.same_owner(&second));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(!profile.exists(), "browser owner is lazy");
     }
 }

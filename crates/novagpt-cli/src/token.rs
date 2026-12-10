@@ -1,5 +1,5 @@
 //! One HTTP secret per OS user, outside workspaces and config.json.
-//! Legacy workspace secrets are migrated once; environment override takes precedence.
+//! Only the shared token is supported; environment override takes precedence.
 use fs2::FileExt;
 use std::{
     env,
@@ -11,35 +11,20 @@ use uuid::Uuid;
 
 const FILE_BYTES: u64 = 256;
 const SHARED_NAME: &str = "http.token";
-const MIGRATION_LOCK: &str = ".token.lock";
+const TOKEN_LOCK: &str = ".token.lock";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Origin {
     Environment,
     Stored { path: PathBuf, created: bool },
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Migration {
-    None,
-    Preserved,
-    Rotated,
-    Cleaned,
-}
-
 pub struct Resolved {
     pub value: String,
     pub origin: Origin,
-    pub migration: Migration,
 }
 impl Resolved {
-    pub fn rotation_warning(&self) -> Option<&'static str> {
-        (self.migration == Migration::Rotated).then_some(
-            "WARNING: multiple old tokens were detected. A new shared token was created; restart HTTP servers and update ChatGPT connections.",
-        )
-    }
-
     pub fn description(&self) -> String {
-        let summary = match &self.origin {
+        match &self.origin {
             Origin::Environment => {
                 "Shared HTTP token: using NOVAGPT_HTTP_TOKEN from environment (hidden).".into()
             }
@@ -48,13 +33,6 @@ impl Resolved {
                 if *created { "generated" } else { "existing" },
                 path.display()
             ),
-        };
-        if let Some(warning) = self.rotation_warning() {
-            format!("{summary} {warning}")
-        } else if self.migration == Migration::Preserved {
-            format!("{summary} The previous token was preserved for all workspaces.")
-        } else {
-            summary
         }
     }
 }
@@ -300,18 +278,17 @@ fn ensure_at(file: &Path) -> io::Result<Resolved> {
             path: file.into(),
             created,
         },
-        migration: Migration::None,
     })
 }
 /// Locking prevents concurrent NovaGPT processes from choosing different
-/// shared tokens during migration or replacement. The file is never unlinked:
+/// shared tokens during initialization or replacement. The file is never unlinked:
 /// waiting processes must not accidentally lock separate inodes.
 fn with_token_lock<T>(file: &Path, action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     ensure_token_directory(file)?;
     let lock_path = file
         .parent()
         .ok_or_else(|| invalid("missing token directory"))?
-        .join(MIGRATION_LOCK);
+        .join(TOKEN_LOCK);
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -332,77 +309,11 @@ fn with_token_lock<T>(file: &Path, action: impl FnOnce() -> io::Result<T>) -> io
     action()
 }
 
-/// Only consider old NovaGPT workspace-token filenames. Other files stay intact.
-fn legacy_files(file: &Path) -> io::Result<Vec<PathBuf>> {
-    let dir = file
-        .parent()
-        .ok_or_else(|| invalid("missing token directory"))?;
-    let mut legacy = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(stem) = name.to_str().and_then(|name| name.strip_suffix(".token")) else {
-            continue;
-        };
-        if stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()) {
-            legacy.push(entry.path());
-        }
-    }
-    legacy.sort();
-    Ok(legacy)
-}
-
-/// Install the common token before removing legacy files. If interrupted,
-/// the existing common token takes precedence and cleanup can safely resume.
-fn migrate_at(file: &Path) -> io::Result<Migration> {
-    let legacy = legacy_files(file)?;
-    // Check every old file before changing anything: reject unsafe paths,
-    // malformed credentials and loose permissions rather than deleting them.
-    let mut preserved = None;
-    for old in &legacy {
-        let value = read_token(old)?;
-        if legacy.len() == 1 {
-            preserved = Some(value);
-        }
-    }
-    let migration = match fs::symlink_metadata(file) {
-        Ok(_) => {
-            read_token(file)?;
-            if legacy.is_empty() {
-                Migration::None
-            } else {
-                Migration::Cleaned
-            }
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            if let Some(value) = preserved {
-                set_at(file, &value, false)?;
-                Migration::Preserved
-            } else if !legacy.is_empty() {
-                ensure_at(file)?;
-                Migration::Rotated
-            } else {
-                Migration::None
-            }
-        }
-        Err(error) => return Err(error),
-    };
-    for old in legacy {
-        // Never follow a symlink introduced after the initial scan.
-        private_file(&old)?;
-        fs::remove_file(old)?;
-    }
-    Ok(migration)
-}
-
 /// Set one token for all workspaces owned by this OS user.
 pub fn set(value: &str, replace: bool) -> io::Result<()> {
     validate_saved(value)?;
     let file = path()?;
-    with_token_lock(&file, || {
-        migrate_at(&file)?;
-        set_at(&file, value, replace)
-    })
+    with_token_lock(&file, || set_at(&file, value, replace))
 }
 
 /// Read one token from a pipe without echoing it or passing it in argv.
@@ -489,16 +400,10 @@ pub fn resolve() -> io::Result<Resolved> {
         return Ok(Resolved {
             value,
             origin: Origin::Environment,
-            migration: Migration::None,
         });
     }
     let file = path()?;
-    with_token_lock(&file, || {
-        let migration = migrate_at(&file)?;
-        let mut resolved = ensure_at(&file)?;
-        resolved.migration = migration;
-        Ok(resolved)
-    })
+    with_token_lock(&file, || ensure_at(&file))
 }
 
 #[cfg(test)]

@@ -2562,7 +2562,78 @@ async fn shutdown_closes_admission_and_joins_worker() {
         manager.result(&info.id).await.unwrap().state,
         AgentState::Cancelled | AgentState::Completed
     ));
-    assert!(manager.inner.tasks.lock().unwrap().is_empty());
+    let tasks = manager.inner.tasks.lock().unwrap();
+    assert!(tasks.closed);
+    assert!(tasks.workers.is_empty());
+    assert!(tasks.cleanups.is_empty());
+}
+
+struct DelayedCancelBackend {
+    cancelling: tokio::sync::Notify,
+    release_cancel: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl AgentBackend for DelayedCancelBackend {
+    fn name(&self) -> &'static str {
+        "delayed-cancel"
+    }
+    fn model(&self) -> &'static str {
+        "fixture"
+    }
+    async fn create(&self, _: &str) -> Result<(), BackendFailure> {
+        Ok(())
+    }
+    async fn send(&self, _: &str, _: &str) -> Result<(String, Option<String>), BackendFailure> {
+        Ok(("done".into(), None))
+    }
+    async fn cancel(&self, _: &str) {
+        self.cancelling.notify_one();
+        self.release_cancel.notified().await;
+    }
+    async fn diagnostics(&self, _: &str) -> serde_json::Value {
+        serde_json::json!({})
+    }
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_cleanup_after_cancellation_caller_disconnects() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = Arc::new(DelayedCancelBackend {
+        cancelling: tokio::sync::Notify::new(),
+        release_cancel: tokio::sync::Notify::new(),
+    });
+    let manager = AgentManager::new(
+        WorkspaceRegistry::new(dir.path(), &[]).unwrap(),
+        backend.clone(),
+    );
+    let info = manager.spawn(tab_task(45)).await.unwrap();
+    assert_eq!(
+        manager.wait(&info.id, 2).await.unwrap().agent.state,
+        AgentState::Completed
+    );
+    let caller = manager.clone();
+    let id = info.id.clone();
+    let rpc = tokio::spawn(async move { caller.cancel(&id).await });
+    backend.cancelling.notified().await;
+    rpc.abort();
+    let _ = rpc.await;
+    let owner = manager.clone();
+    let mut shutdown = tokio::spawn(async move { owner.shutdown().await });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut shutdown)
+            .await
+            .is_err()
+    );
+    backend.release_cancel.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(3), shutdown)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        manager.cancel(&info.id).await,
+        Err(AgentError::ShuttingDown)
+    ));
 }
 
 /// Model the real adapter's two independent boundaries: startup acknowledgement

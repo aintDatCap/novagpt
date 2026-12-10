@@ -209,13 +209,38 @@ type ConversationRecorder = Arc<dyn Fn(&str, &str) + Send + Sync>;
 type AgentUsageReporter = Arc<dyn Fn(&str, &str, usize, Option<usize>, bool) + Send + Sync>;
 
 #[cfg(feature = "coding")]
+#[derive(Default)]
+struct LifecycleTasks {
+    workers: Vec<tokio::task::JoinHandle<()>>,
+    cleanups: Vec<tokio::task::JoinHandle<()>>,
+    closed: bool,
+}
+
+#[cfg(feature = "coding")]
+impl LifecycleTasks {
+    // Register cleanup before releasing the entry transition lock. Dropping
+    // an RPC receipt never cancels manager-owned cleanup.
+    fn spawn_cleanup<T: Send + 'static>(
+        &mut self,
+        future: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> tokio::sync::oneshot::Receiver<T> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.cleanups.retain(|task| !task.is_finished());
+        self.cleanups.push(tokio::spawn(async move {
+            let _ = sender.send(future.await);
+        }));
+        receiver
+    }
+}
+
+#[cfg(feature = "coding")]
 struct Inner {
     backend: Arc<dyn AgentBackend>,
     workspaces: WorkspaceRegistry,
     vm: OnceLock<VmManager>,
     spawn_gate: Mutex<()>,
     stopping: AtomicBool,
-    tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    tasks: std::sync::Mutex<LifecycleTasks>,
     // Serialize startup through the submission boundary, never through reply polling.
     tab_gate: Mutex<()>,
     entries: Mutex<HashMap<String, Entry>>,
@@ -246,7 +271,7 @@ impl AgentManager {
                 vm: OnceLock::new(),
                 spawn_gate: Mutex::new(()),
                 stopping: AtomicBool::new(false),
-                tasks: std::sync::Mutex::new(Vec::new()),
+                tasks: std::sync::Mutex::new(LifecycleTasks::default()),
                 tab_gate: Mutex::new(()),
                 entries: Mutex::new(HashMap::new()),
                 history: OnceLock::new(),
@@ -747,8 +772,8 @@ impl AgentManager {
             }
         });
         let mut tasks = self.inner.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        tasks.retain(|task| !task.is_finished());
-        tasks.push(task);
+        tasks.workers.retain(|task| !task.is_finished());
+        tasks.workers.push(task);
     }
 
     /// Stop admission, cancel live workers and join backend tasks. The owner
@@ -778,9 +803,20 @@ impl AgentManager {
             });
         }
         while cancellations.join_next().await.is_some() {}
-        let tasks =
-            std::mem::take(&mut *self.inner.tasks.lock().unwrap_or_else(|e| e.into_inner()));
-        for mut task in tasks {
+        let (workers, cleanups) = {
+            let mut tasks = self.inner.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            tasks.closed = true;
+            (
+                std::mem::take(&mut tasks.workers),
+                std::mem::take(&mut tasks.cleanups),
+            )
+        };
+        // Cleanup may own the mutation gate or a VM lease even after its
+        // caller disconnects. The server applies its outer shutdown deadline.
+        for task in cleanups {
+            let _ = task.await;
+        }
+        for mut task in workers {
             if tokio::time::timeout(std::time::Duration::from_secs(2), &mut task)
                 .await
                 .is_err()
@@ -1032,37 +1068,39 @@ impl AgentManager {
     pub async fn cancel(&self, id: &str) -> AgentResult<AgentInfo> {
         let gate = self.patch_gate(id).await?;
         let patch_guard = gate.lock_owned().await;
-        let info = {
+        let receipt = {
             let mut agents = self.inner.entries.lock().await;
             let entry = agents.get_mut(id).ok_or(AgentError::NotFound)?;
+            let mut tasks = self.inner.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            if tasks.closed {
+                return Err(AgentError::ShuttingDown);
+            }
             entry.epoch += 1; // invalidates any pending backend completion
             entry.info.epoch = entry.epoch;
             entry.info.state = AgentState::Cancelled;
             entry.ready = false;
             entry.pending_prompt.clear();
             entry.updates.send_replace(entry.info.clone());
-            entry.info.clone()
+            let info = entry.info.clone();
+            let manager = self.clone();
+            let id = id.to_owned();
+            tasks.spawn_cleanup(async move {
+                let _guard = patch_guard;
+                let _ = manager.remember(&info).await;
+                manager.inner.backend.cancel(&id).await;
+                manager.inner.backend.close(&id).await;
+                manager.cleanup_vm(&id).await;
+                manager
+                    .inner
+                    .entries
+                    .lock()
+                    .await
+                    .get(&id)
+                    .map(|entry| entry.info.clone())
+                    .unwrap_or(info)
+            })
         };
-        // Cleanup must survive a disconnected cancellation RPC.
-        let manager = self.clone();
-        let id = id.to_owned();
-        tokio::spawn(async move {
-            let _guard = patch_guard;
-            let _ = manager.remember(&info).await;
-            manager.inner.backend.cancel(&id).await;
-            manager.inner.backend.close(&id).await;
-            manager.cleanup_vm(&id).await;
-            manager
-                .inner
-                .entries
-                .lock()
-                .await
-                .get(&id)
-                .map(|entry| entry.info.clone())
-                .unwrap_or(info)
-        })
-        .await
-        .map_err(|_| AgentError::Backend)
+        receipt.await.map_err(|_| AgentError::Backend)
     }
 
     pub async fn status(&self, id: Option<&str>) -> AgentResult<AgentStatus> {
@@ -1115,9 +1153,13 @@ impl AgentManager {
             .await
             .map_err(|_| AgentError::CompletionDenied)?;
         let patch_guard = gate.lock_owned().await;
-        {
+        let receipt = {
             let mut agents = self.inner.entries.lock().await;
             let entry = agents.get_mut(id).ok_or(AgentError::CompletionDenied)?;
+            let mut tasks = self.inner.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            if tasks.closed {
+                return Err(AgentError::ShuttingDown);
+            }
             if !entry.ready
                 || entry.completion_claimed
                 || !matches!(entry.info.state, AgentState::Running | AgentState::Waiting)
@@ -1141,15 +1183,14 @@ impl AgentManager {
             });
             entry.pending_prompt.clear();
             entry.completion_code.clear();
-        }
-        let manager = self.clone();
-        let id = id.to_owned();
-        tokio::spawn(async move {
-            let _patch_guard = patch_guard;
-            manager.finish_claimed(&id).await
-        })
-        .await
-        .map_err(|_| AgentError::Backend)?
+            let manager = self.clone();
+            let id = id.to_owned();
+            tasks.spawn_cleanup(async move {
+                let _patch_guard = patch_guard;
+                manager.finish_claimed(&id).await
+            })
+        };
+        receipt.await.map_err(|_| AgentError::Backend)?
     }
 
     async fn finish_claimed(&self, id: &str) -> AgentResult<AgentCompletionAck> {
@@ -1173,6 +1214,23 @@ impl AgentManager {
         self.emit(&ack.id, AgentLogStage::Completed);
         self.cleanup_vm(&ack.id).await;
         Ok(ack)
+    }
+
+    /// Opaque workspace association for metadata accounting. No prompt,
+    /// credentials or response are cloned; this is not worker authentication.
+    pub async fn workspace_id(&self, id: &str) -> Option<String> {
+        self.inner
+            .entries
+            .lock()
+            .await
+            .get(id)
+            .map(|entry| entry.info.workspace_id.clone())
+            .or_else(|| {
+                self.recovered()
+                    .iter()
+                    .find(|info| info.id == id)
+                    .map(|info| info.workspace_id.clone())
+            })
     }
 
     pub async fn result(&self, id: &str) -> AgentResult<AgentInfo> {

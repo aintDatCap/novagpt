@@ -7,6 +7,7 @@ mod i18n;
 mod logging;
 mod ngrok_install;
 mod provisioning_cli;
+mod server_runtime;
 mod sessions;
 mod settings;
 mod token;
@@ -16,10 +17,8 @@ mod tunnel;
 #[cfg(windows)]
 use clap::ValueEnum;
 use clap::{Parser, Subcommand};
-use novagpt_agents::{AgentManager, ChatGptBackend};
 use novagpt_browser::{BrowserBridge, ChatGptBrowser};
 use novagpt_core::WorkspaceRegistry;
-use novagpt_mcp::NovaExtras;
 #[cfg(windows)]
 use novagpt_vm::windows_direct::GuestCredential;
 #[cfg(windows)]
@@ -32,7 +31,6 @@ use settings::LocalSettings;
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
-    sync::Arc,
 };
 
 #[derive(Parser)]
@@ -562,9 +560,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match action {
             TokenCommand::Show => {
                 let resolved = token::resolve()?;
-                if let Some(warning) = resolved.rotation_warning() {
-                    eprintln!("{warning}");
-                }
+
                 println!("{}", resolved.value);
             }
             TokenCommand::Path => println!("{}", token::path()?.display()),
@@ -673,18 +669,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(action) = &cli.command {
         match action {
             Command::BrowserLogin => {
-                let env_chrome = std::env::var_os("NOVAGPT_CHROME_PATH").map(PathBuf::from);
-                let chosen = cli
-                    .chatgpt_chrome
-                    .as_deref()
-                    .or(env_chrome.as_deref())
-                    .or(local.chrome_executable.as_deref());
-                let executable = chrome::discover(chosen)?;
-                let profile = cli.chatgpt_profile.clone().unwrap_or_else(|| {
-                    settings::global_dir()
-                        .expect("user state directory required")
-                        .join("browser")
-                });
+                let executable = server_runtime::discover_chrome(
+                    cli.chatgpt_chrome.as_deref(),
+                    local.chrome_executable.as_deref(),
+                )?;
+                let profile = match cli.chatgpt_profile.clone() {
+                    Some(profile) => profile,
+                    None => settings::global_dir()?.join("browser"),
+                };
                 println!("Opening dedicated NovaGPT Chrome for manual authentication.");
                 println!("Complete any login/verification yourself, then close the Chrome window.");
                 ChatGptBrowser::manual_login(executable, profile).await?;
@@ -942,12 +934,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             || cli.chatgpt_chrome.is_some()
             || cli.chatgpt_profile.is_some()
             || cli.browser_dev_origin.is_some());
-    let configured_chrome = cli
-        .chatgpt_chrome
-        .or_else(|| std::env::var_os("NOVAGPT_CHROME_PATH").map(PathBuf::from))
-        .or(local.chrome_executable);
     let chrome = if requested_browser {
-        Some(chrome::discover(configured_chrome.as_deref())?)
+        Some(server_runtime::discover_chrome(
+            cli.chatgpt_chrome.as_deref(),
+            local.chrome_executable.as_deref(),
+        )?)
     } else {
         None
     };
@@ -973,58 +964,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (None, None) => None,
         _ => return Err("--chatgpt-chrome and --chatgpt-profile must be supplied together".into()),
     };
-    let audit_dir = logging::audit_directory(&root)?;
-    let audit = if serving {
-        novagpt_mcp::AuditTrail::persistent(audit_dir.clone())?
-    } else {
-        novagpt_mcp::AuditTrail::default()
-    };
-    let usage = if serving && local.usage_profiler_enabled {
-        novagpt_mcp::UsageProfiler::persistent(audit_dir.clone())?
-    } else {
-        novagpt_mcp::UsageProfiler::disabled()
-    };
-    let agents = browser
-        .as_ref()
-        .map(|browser| -> std::io::Result<_> {
-            let agent_audit = audit.clone();
-            let agent_usage = usage.clone();
-            let session_runtime = tokio::runtime::Handle::current();
-            Ok(AgentManager::new(
-                workspaces.clone(),
-                Arc::new(ChatGptBackend::new(browser.clone())),
-            )
-            .with_history(audit_dir.join("agent-history.json"))?
-            .with_diagnostic_reporter(move |id, stage| {
-                agent_audit.record_agent(stage.audit_name(), stage.is_failure(), id);
-            })
-            .with_usage_reporter(
-                move |id, repository_id, input_chars, output_chars, failed| {
-                    agent_usage.observe_model_turn(
-                        id,
-                        repository_id,
-                        input_chars,
-                        output_chars,
-                        failed,
-                    );
-                },
-            )
-            .with_conversation_recorder(move |id, url| {
-                // Owner-private index only: no prompt or reply is written here.
-                let id = id.to_owned();
-                let url = url.to_owned();
-                session_runtime.spawn_blocking(move || {
-                    if let Ok(store) = sessions::SessionStore::open_default() {
-                        let _ = store.record(sessions::SessionKind::Subagent, &id, &url, None);
-                    }
-                });
-            }))
-        })
-        .transpose()?;
-    let agents = agents.map(|manager| match &vm {
-        Some(vm_manager) => manager.with_vm_manager(vm_manager.clone()),
-        None => manager,
-    });
     let browser_bridge = match (
         cli.browser_bridge_port,
         cli.browser_bridge_origin.as_deref(),
@@ -1037,15 +976,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     };
-    let mut extras = NovaExtras {
+    let components = server_runtime::RuntimeComponents {
         vm,
-        agents,
         browser,
         browser_bridge,
-        output_store: novagpt_mcp::OutputStore::default(),
-        audit,
-        usage,
-        http_public_hostname: None,
+        usage_enabled: local.usage_profiler_enabled,
+    };
+    let mut extras = if serving {
+        let audit_dir = logging::audit_directory(&root)?;
+        let state = workspaces.clone();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || components.serve(&state, audit_dir, runtime)).await??
+    } else {
+        components.offline()
     };
     match cli.command {
         Some(Command::Stdio) => novagpt_mcp::run_stdio_with(workspaces, extras).await?,
@@ -1059,9 +1002,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ngrok = !no_ngrok && (ngrok || local.ngrok_enabled);
             let ngrok_domain = ngrok_domain.or_else(|| local.ngrok_domain.clone());
             let resolved = token::resolve()?;
-            if let Some(warning) = resolved.rotation_warning() {
-                eprintln!("{warning}");
-            }
+
             let token = resolved.value;
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
             if ngrok {

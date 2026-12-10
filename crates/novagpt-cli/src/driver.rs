@@ -2,7 +2,7 @@
 //! ChromeDriver runtime used by the optional managed backend.
 //!
 //! Status never downloads. Install downloads only a verified Chrome for
-//! Testing/legacy ChromeDriver matching the installed Chrome milestone, then
+//! Testing ChromeDriver matching the installed Chrome milestone, then
 //! patches a disposable copy in NovaGPT's own store. No browser, profile,
 //! cookie or account is opened by these commands.
 use novagpt_browser::managed::{

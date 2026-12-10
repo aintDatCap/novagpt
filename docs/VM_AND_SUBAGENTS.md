@@ -290,7 +290,7 @@ With ChatGPT Browser enabled, NovaGPT uses the **first worker's own tab** to fin
 Call `subagent_spawn`:
 
 ```json
-{"role":"explorer","connector_name":"NovaGPT Laptop","task":"Inspect the HTTP session lifecycle and identify concurrency risks.","paths":["crates/novagpt-mcp/src/lib.rs"]}
+{"role":"explorer","connector_name":"NovaGPT Laptop","task":"Inspect the HTTP session lifecycle and identify concurrency risks.","paths":["crates/novagpt-mcp/src/transport.rs"]}
 ```
 
 The call responds promptly with an `agent-...` ID. Every delegated task includes a **private six-character URL-safe completion code** in its prompt. On finishing, the subagent calls the MCP tool `subagent_finished` using its own `id`, `code` and full `result`. NovaGPT verifies the current task's code, stops the previous tab's response poller before marking it `completed`, and wakes the parent waiting with `subagent_wait` without requiring Chrome to recognize a finished response. Subsequent messages are rejected as busy until cleanup finishes, preventing overlapping sends. If the callback RPC disconnects after the result is claimed, cleanup still completes in an owned task. The code is **not** returned by spawn/status/wait, is accepted only once, and changes for each new task (manual verification resume retains the same code). Five failed code attempts disable this completion callback for that task; the browser may still provide the result normally. A six-character code provides only 36 bits of entropy, so the callback also relies on authenticated MCP access and the failure limit. Treat the code as private and avoid passing it through logs or regular messages. The result remains **untrusted**, and the parent must verify claims independently.

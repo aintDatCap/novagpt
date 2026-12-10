@@ -3,7 +3,6 @@
 use crate::{FileDocument, NovaError, NovaResult, WorkspaceRegistry};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{fs, io::Write};
 
 const MAX_HANDOFF: usize = 32 * 1024;
 
@@ -46,28 +45,8 @@ impl WorkspaceRegistry {
                 "Handoff text must be nonempty UTF-8 and <=32768 bytes".into(),
             ));
         }
-        let target = self.resolve(workspace_id, &relative, true)?;
-        self.with_write_lock(&target, || {
-            self.resolve(workspace_id, &relative, true)?;
-            if target.exists() {
-                return Err(NovaError::InvalidInput(
-                    "Handoff ID already exists; refusing overwrite".into(),
-                ));
-            }
-            let parent = target.parent().ok_or(NovaError::OutsideAllowedRoot)?;
-            fs::create_dir_all(parent)?;
-            self.resolve(workspace_id, &relative, true)?;
-            let mut output = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)?;
-            if let Err(error) = output
-                .write_all(instructions.as_bytes())
-                .and_then(|_| output.sync_all())
-            {
-                let _ = fs::remove_file(&target);
-                return Err(NovaError::Io(error));
-            }
+        self.create_new_file(workspace_id, &relative, instructions)?;
+        {
             Ok(HandoffReceipt {
                 id: id.into(),
                 path: relative,
@@ -75,7 +54,7 @@ impl WorkspaceRegistry {
                 sha256: hex::encode(Sha256::digest(instructions.as_bytes())),
                 executed: false,
             })
-        })
+        }
     }
 
     pub fn read_handoff(&self, workspace_id: Option<&str>, id: &str) -> NovaResult<FileDocument> {

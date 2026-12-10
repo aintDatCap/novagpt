@@ -236,7 +236,8 @@ impl LocalSettings {
             return Err(invalid("invalid ChatGPT project URL"));
         }
         if self.browser_enabled
-            && crate::chrome::discover(self.chrome_executable.as_deref()).is_err()
+            && crate::server_runtime::discover_chrome(None, self.chrome_executable.as_deref())
+                .is_err()
         {
             return Err(invalid(
                 "browser requires an installed Chrome executable or valid override",

@@ -19,5 +19,14 @@ grep-regex = "=0.1.14"
 grep-searcher = "=0.1.17"
 ignore = "=0.4.34"
 
-[dev-dependencies]
 tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+# Already locked transitively; safe descriptor-relative open and process groups.
+rustix = { version = "=1.1.5", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+# Safe wrapper assigns a suspended child to a kill-on-close Job Object before resuming it.
+process-wrap = { version = "=10.0.2", default-features = false, features = ["tokio1", "job-object", "kill-on-drop"] }
+# Already locked through the ignore walker; safe handle link-count and identity queries.
+winapi-util = "=0.1.11"

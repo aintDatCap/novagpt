@@ -1,14 +1,11 @@
+use crate::guarded_file::{FileAccess, read_bounded, replace_contents};
 use crate::workspace::{NovaError, NovaResult, WorkspaceRegistry, blocked};
 use grep_regex::RegexMatcher;
 use grep_searcher::{SearcherBuilder, sinks::UTF8};
 use ignore::WalkBuilder;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::{Read, Write},
-    path::Path,
-};
+use std::{fs, io::Write, path::Path};
 
 #[derive(Debug, Serialize)]
 pub struct FileDocument {
@@ -59,29 +56,21 @@ impl WorkspaceRegistry {
     pub fn read_file(&self, id: Option<&str>, relative: &str) -> NovaResult<FileDocument> {
         let root = self.workspace(id)?.root;
         let path = self.resolve(id, relative, false)?;
-        let cap = self.max_read_bytes();
-        if fs::metadata(&path)?.len() > cap as u64 {
-            return Err(NovaError::TooLarge(cap));
-        }
-        let mut bytes = Vec::new();
-        fs::File::open(&path)?
-            .take((cap + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > cap {
-            return Err(NovaError::TooLarge(cap));
-        }
+        let bytes = self.guarded_read(id, &path, self.max_read_bytes())?;
         if bytes.contains(&0) {
             return Err(NovaError::BinaryFile);
         }
-        let text = String::from_utf8(bytes.clone()).map_err(|_| NovaError::InvalidText)?;
+        let sha256 = hex_sha(&bytes);
+        let len = bytes.len();
+        let text = String::from_utf8(bytes).map_err(|_| NovaError::InvalidText)?;
         Ok(FileDocument {
             path: path
                 .strip_prefix(root)
                 .unwrap_or(&path)
                 .display()
                 .to_string(),
-            sha256: hex_sha(&bytes),
-            bytes: bytes.len(),
+            sha256,
+            bytes: len,
             text,
         })
     }
@@ -94,26 +83,31 @@ impl WorkspaceRegistry {
         self.with_write_lock(&path, || {
             // Recheck after acquiring the per-file lock.
             self.resolve(request.workspace_id, request.path, true)?;
-            if path.exists() {
-                let current = fs::read(&path)?;
-                check_hash(&current, request.expected_sha256)?;
-            } else if request.expected_sha256.is_some() {
-                return Err(NovaError::StaleWrite);
+            if request.create_dirs && request.expected_sha256.is_none() {
+                self.guarded_create_parents(request.workspace_id, &path)?;
             }
-            if request.create_dirs
-                && let Some(parent) = path.parent()
-            {
-                fs::create_dir_all(parent)?;
-            }
-            // Windows-compatible bounded write. Replacement atomicity is not
-            // fully verified: track as pending, never claim otherwise.
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&path)?;
-            file.write_all(request.content.as_bytes())?;
-            file.sync_all()?;
+            let mut file = if let Some(expected) = request.expected_sha256 {
+                let mut file =
+                    match self.guarded_open(request.workspace_id, &path, FileAccess::Update) {
+                        Err(NovaError::Io(error))
+                            if error.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            return Err(NovaError::StaleWrite);
+                        }
+                        other => other?,
+                    };
+                let current = read_bounded(&mut file, self.max_write_bytes())?;
+                check_hash(&current, Some(expected))?;
+                file
+            } else {
+                match self.guarded_open(request.workspace_id, &path, FileAccess::Write) {
+                    Err(NovaError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                        self.guarded_open(request.workspace_id, &path, FileAccess::CreateNew)?
+                    }
+                    other => other?,
+                }
+            };
+            replace_contents(&mut file, request.content.as_bytes())?;
             self.receipt(request.workspace_id, &path, request.content.as_bytes())
         })
     }
@@ -137,17 +131,11 @@ impl WorkspaceRegistry {
         let target = self.resolve(workspace_id, relative, true)?;
         self.with_write_lock(&target, || {
             self.resolve(workspace_id, relative, true)?;
-            let parent = target
-                .parent()
-                .ok_or_else(|| NovaError::InvalidInput("Invalid file parent".into()))?;
-            fs::create_dir_all(parent)?;
+            self.guarded_create_parents(workspace_id, &target)?;
             self.resolve(workspace_id, relative, true)?;
             // create_new uses exclusive creation, preventing overwrites even
             // across independent NovaGPT processes or concurrent agents.
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&target)?;
+            let mut file = self.guarded_open(workspace_id, &target, FileAccess::CreateNew)?;
             file.write_all(content.as_bytes())?;
             file.sync_all()?;
             self.receipt(workspace_id, &target, content.as_bytes())
@@ -161,7 +149,9 @@ impl WorkspaceRegistry {
         let path = self.resolve(request.workspace_id, request.path, true)?;
         self.with_write_lock(&path, || {
             self.resolve(request.workspace_id, request.path, true)?;
-            let current = fs::read(&path)?;
+            let cap = self.max_write_bytes();
+            let mut file = self.guarded_open(request.workspace_id, &path, FileAccess::Update)?;
+            let current = read_bounded(&mut file, cap)?;
             check_hash(&current, request.expected_sha256)?;
             let text = String::from_utf8(current).map_err(|_| NovaError::InvalidText)?;
             let occurrences = text.matches(request.old_text).count();
@@ -171,20 +161,23 @@ impl WorkspaceRegistry {
             if request.replace_all && occurrences == 0 {
                 return Err(NovaError::ReplacementCount(0));
             }
-            let updated = if request.replace_all {
-                text.replace(request.old_text, request.new_text)
-            } else {
-                text.replacen(request.old_text, request.new_text, 1)
-            };
-            if updated.len() > self.max_write_bytes() {
-                return Err(NovaError::TooLarge(self.max_write_bytes()));
+            // Count nonoverlapping matches before allocating the output. The
+            // removed bytes are a subset of text; expansion may overflow.
+            let removed = occurrences * request.old_text.len();
+            let output_len = occurrences
+                .checked_mul(request.new_text.len())
+                .and_then(|added| (text.len() - removed).checked_add(added))
+                .filter(|&len| len <= cap)
+                .ok_or(NovaError::TooLarge(cap))?;
+            let mut updated = String::with_capacity(output_len);
+            let mut cursor = 0;
+            for (offset, matched) in text.match_indices(request.old_text) {
+                updated.push_str(&text[cursor..offset]);
+                updated.push_str(request.new_text);
+                cursor = offset + matched.len();
             }
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&path)?;
-            file.write_all(updated.as_bytes())?;
-            file.sync_all()?;
+            updated.push_str(&text[cursor..]);
+            replace_contents(&mut file, updated.as_bytes())?;
             self.receipt(request.workspace_id, &path, updated.as_bytes())
         })
     }
@@ -269,25 +262,11 @@ impl WorkspaceRegistry {
             let Ok(path) = self.resolve(id, relative_str, false) else {
                 continue;
             };
-            if !fs::metadata(&path)
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= max_bytes as u64)
-            {
-                continue;
-            }
-            // A bounded pre-read prevents binary or invalid UTF-8 matches from
-            // being reported before a later NUL/invalid byte is encountered.
-            let mut bytes = Vec::new();
-            let Ok(file) = fs::File::open(&path) else {
+            // Read the entire bounded snapshot before reporting any match.
+            let Ok(bytes) = self.guarded_read(id, &path, max_bytes) else {
                 continue;
             };
-            if file
-                .take((max_bytes + 1) as u64)
-                .read_to_end(&mut bytes)
-                .is_err()
-                || bytes.len() > max_bytes
-                || bytes.contains(&0)
-                || std::str::from_utf8(&bytes).is_err()
-            {
+            if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
                 continue;
             }
             let mut searcher = SearcherBuilder::new().line_number(true).build();
@@ -335,10 +314,7 @@ impl WorkspaceRegistry {
                 continue;
             }
             let target = self.resolve(id, &item.path, false)?;
-            if fs::metadata(&target).is_ok_and(|m| m.len() > self.max_read_bytes() as u64) {
-                continue;
-            }
-            if let Ok(bytes) = fs::read(&target) {
+            if let Ok(bytes) = self.guarded_read(id, &target, self.max_read_bytes()) {
                 if bytes.contains(&0) {
                     continue;
                 }
@@ -586,6 +562,58 @@ mod tests {
             registry.read_file(None, "huge.txt"),
             Err(NovaError::TooLarge(_))
         ));
+    }
+
+    #[test]
+    fn mutations_bound_existing_snapshots_and_replacement_expansion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = WorkspaceRegistry::new(tmp.path(), &[]).unwrap();
+        let cap = registry.max_write_bytes();
+        let path = tmp.path().join("huge.txt");
+        let huge = "a".repeat(cap + 1);
+        fs::write(&path, &huge).unwrap();
+        assert!(matches!(
+            registry.edit_file(EditRequest {
+                workspace_id: None, path: "huge.txt", old_text: "a", new_text: "",
+                expected_sha256: None, replace_all: true,
+            }), Err(NovaError::TooLarge(limit)) if limit == cap
+        ));
+        assert!(matches!(
+            registry.write_file(FileWriteRequest {
+                workspace_id: None, path: "huge.txt", content: "small",
+                expected_sha256: Some(&hex_sha(huge.as_bytes())), create_dirs: false,
+            }), Err(NovaError::TooLarge(limit)) if limit == cap
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), huge);
+        registry
+            .write_file(FileWriteRequest {
+                workspace_id: None,
+                path: "huge.txt",
+                content: "éé",
+                expected_sha256: None,
+                create_dirs: false,
+            })
+            .unwrap();
+        let expansion = "a".repeat(cap / 2 + 1);
+        assert!(matches!(
+            registry.edit_file(EditRequest {
+                workspace_id: None, path: "huge.txt", old_text: "é", new_text: &expansion,
+                expected_sha256: None, replace_all: true,
+            }), Err(NovaError::TooLarge(limit)) if limit == cap
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "éé");
+        let exact = "a".repeat(cap / 2);
+        let receipt = registry
+            .edit_file(EditRequest {
+                workspace_id: None,
+                path: "huge.txt",
+                old_text: "é",
+                new_text: &exact,
+                expected_sha256: None,
+                replace_all: true,
+            })
+            .unwrap();
+        assert_eq!(receipt.bytes, cap);
     }
 
     #[test]

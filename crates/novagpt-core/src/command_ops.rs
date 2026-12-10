@@ -106,40 +106,24 @@ impl WorkspaceRegistry {
             .env_remove("NOVAGPT_HTTP_TOKEN");
 
         let start = Instant::now();
-        let mut child = process.spawn().map_err(|_| {
-            NovaError::InvalidInput("Requested shell or executable unavailable".into())
-        })?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| NovaError::InvalidInput("Process stdout unavailable".into()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| NovaError::InvalidInput("Process stderr unavailable".into()))?;
-        let captured = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
-            tokio::join!(
-                crate::process_output::read_bounded(stdout, MAX_OUTPUT),
-                crate::process_output::read_bounded(stderr, MAX_OUTPUT),
-                child.wait()
-            )
-        })
-        .await;
+        let captured =
+            crate::process_output::capture(process, Duration::from_millis(timeout_ms), MAX_OUTPUT)
+                .await;
         let (exit_code, termination_reason, out, err, truncated) = match captured {
-            Ok((Ok((out, ot)), Ok((err, et)), Ok(status))) => {
-                (status.code(), "exit", out, err, ot || et)
-            }
-            Ok(_) => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
-                return Err(NovaError::InvalidInput(
-                    "Unable to collect command output".into(),
-                ));
-            }
-            Err(_) => {
-                let _ = child.start_kill();
-                let _ = child.wait().await;
+            Ok(value) => (
+                value.status.code(),
+                "exit",
+                value.stdout,
+                value.stderr,
+                value.truncated,
+            ),
+            Err(crate::process_output::CaptureError::Timeout) => {
                 (None, "timeout", Vec::new(), Vec::new(), false)
+            }
+            Err(crate::process_output::CaptureError::Io(_)) => {
+                return Err(NovaError::InvalidInput(
+                    "Requested shell unavailable or command output failed".into(),
+                ));
             }
         };
 

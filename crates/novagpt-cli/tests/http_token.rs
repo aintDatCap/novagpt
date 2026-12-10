@@ -366,93 +366,28 @@ fn create_legacy_token(home: &Path, legacy_name: char, value: &str) -> std::path
 }
 
 #[test]
-fn one_legacy_token_is_preserved_and_removed_from_old_location() {
+fn obsolete_workspace_tokens_are_neither_read_nor_removed() {
     let first = tempfile::tempdir().unwrap();
     let second = tempfile::tempdir().unwrap();
     let private = tempfile::tempdir().unwrap();
     let previous = "1".repeat(64);
-    let legacy = create_legacy_token(private.path(), 'a', &previous);
-    let unrelated = private
-        .path()
-        .join("NovaGPT")
-        .join("tokens")
-        .join("keep.txt");
-    fs::write(&unrelated, "keep").unwrap();
-    for root in [&first, &second] {
-        let output = run(root.path(), private.path(), "show");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), previous);
-    }
-    assert!(!legacy.exists());
-    assert_eq!(fs::read_to_string(unrelated).unwrap(), "keep");
-    assert_eq!(
-        fs::read_to_string(private.path().join("NovaGPT/tokens/http.token")).unwrap(),
-        previous
-    );
-}
-
-#[test]
-fn multiple_legacy_tokens_are_discarded_for_one_new_token() {
-    let first = tempfile::tempdir().unwrap();
-    let second = tempfile::tempdir().unwrap();
-    let private = tempfile::tempdir().unwrap();
-    let a = "1".repeat(64);
-    let b = "2".repeat(64);
-    let old_a = create_legacy_token(private.path(), 'a', &a);
-    let old_b = create_legacy_token(private.path(), 'b', &b);
+    let old = create_legacy_token(private.path(), 'a', &previous);
+    let invalid = create_legacy_token(private.path(), 'b', "invalid");
     let shown = run(first.path(), private.path(), "show");
-    assert!(
-        shown.status.success(),
-        "{}",
-        String::from_utf8_lossy(&shown.stderr)
-    );
-    assert!(String::from_utf8_lossy(&shown.stderr).contains("WARNING"));
+    assert!(shown.status.success());
     let current = String::from_utf8(shown.stdout).unwrap().trim().to_owned();
     assert_eq!(current.len(), 64);
-    assert_ne!(current, a);
-    assert_ne!(current, b);
-    assert!(!old_a.exists());
-    assert!(!old_b.exists());
-    assert_eq!(
-        String::from_utf8(run(second.path(), private.path(), "show").stdout)
-            .unwrap()
-            .trim(),
-        current
-    );
-}
-
-#[test]
-fn existing_shared_token_wins_if_previous_cleanup_was_interrupted() {
-    let root = tempfile::tempdir().unwrap();
-    let private = tempfile::tempdir().unwrap();
-    let first = run(root.path(), private.path(), "show");
-    assert!(first.status.success());
-    let shared = String::from_utf8(first.stdout).unwrap().trim().to_owned();
-    let old = create_legacy_token(private.path(), 'd', &"3".repeat(64));
-    let current = run(root.path(), private.path(), "show");
-    assert!(current.status.success());
-    assert_eq!(String::from_utf8(current.stdout).unwrap().trim(), shared);
-    assert!(!old.exists());
-}
-
-#[test]
-fn migration_refuses_invalid_legacy_files_without_deleting_them() {
-    let root = tempfile::tempdir().unwrap();
-    let private = tempfile::tempdir().unwrap();
-    let old = create_legacy_token(private.path(), 'a', "invalid");
-    let shown = run(root.path(), private.path(), "show");
-    assert!(!shown.status.success());
-    assert_eq!(fs::read_to_string(old).unwrap(), "invalid");
-    assert!(!private.path().join("NovaGPT/tokens/http.token").exists());
+    assert_ne!(current, previous);
+    assert_eq!(fs::read_to_string(old).unwrap(), previous);
+    assert_eq!(fs::read_to_string(invalid).unwrap(), "invalid");
+    let shown = run(second.path(), private.path(), "show");
+    assert!(shown.status.success());
+    assert_eq!(String::from_utf8(shown.stdout).unwrap().trim(), current);
 }
 
 #[cfg(unix)]
 #[test]
-fn migration_refuses_symlinks_without_touching_their_targets() {
+fn obsolete_workspace_token_symlink_is_not_followed_or_removed() {
     use std::os::unix::fs::symlink;
     let root = tempfile::tempdir().unwrap();
     let private = tempfile::tempdir().unwrap();
@@ -461,12 +396,12 @@ fn migration_refuses_symlinks_without_touching_their_targets() {
     let outside = private.path().join("other");
     fs::write(&outside, "must remain unchanged").unwrap();
     symlink(&outside, &old).unwrap();
-    assert!(!run(root.path(), private.path(), "show").status.success());
+    assert!(run(root.path(), private.path(), "show").status.success());
+    assert!(old.symlink_metadata().unwrap().file_type().is_symlink());
     assert_eq!(
         fs::read_to_string(outside).unwrap(),
         "must remain unchanged"
     );
-    assert!(!private.path().join("NovaGPT/tokens/http.token").exists());
 }
 
 #[test]

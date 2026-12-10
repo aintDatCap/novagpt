@@ -1,8 +1,7 @@
 //! Platform names and versions used by Chrome for Testing (CfT).
 //!
 //! The names are part of the public CfT download layout, not copied
-//! implementation text. CfT publishes only Chrome 113+; `legacy_*` helpers
-//! preserve upstream's pre-115 Google Storage path.
+//! implementation text. NovaGPT uses the Chrome 115+ distribution layout.
 use super::error::UpstreamError;
 use std::fmt;
 
@@ -56,16 +55,6 @@ impl Platform {
         }
     }
 
-    /// Legacy ChromeDriver 114-and-earlier platform identifier.
-    pub fn legacy_name(self) -> &'static str {
-        match self {
-            Self::Linux64 => "linux64",
-            Self::LinuxArm64 => "linux64",
-            Self::MacX64 | Self::MacArm64 => "mac64",
-            Self::Win32 | Self::Win64 => "win32",
-        }
-    }
-
     pub fn executable_name(self) -> &'static str {
         if matches!(self, Self::Win32 | Self::Win64) {
             "chromedriver.exe"
@@ -74,21 +63,13 @@ impl Platform {
         }
     }
 
-    /// Path inside the archive, relative to its root.
+    /// Path inside the Chrome for Testing archive, relative to its root.
     pub fn archive_binary_path(self) -> String {
-        if matches!(self, Self::Win32 | Self::Win64) {
-            format!("chromedriver-{}/chromedriver.exe", self.cft_name())
-        } else {
-            format!("chromedriver-{}/chromedriver", self.cft_name())
-        }
-    }
-
-    pub fn legacy_archive_binary_path(self) -> &'static str {
-        if matches!(self, Self::Win32 | Self::Win64) {
-            "chromedriver.exe"
-        } else {
-            "chromedriver"
-        }
+        format!(
+            "chromedriver-{}/{}",
+            self.cft_name(),
+            self.executable_name()
+        )
     }
 }
 
@@ -125,12 +106,6 @@ impl ChromeVersion {
     /// boundary. Patch/minor drift within a milestone is accepted.
     pub fn same_milestone(self, other: Self) -> bool {
         self.major == other.major
-    }
-
-    /// CfT supports 115+ in the modern layout; older releases use the legacy
-    /// storage layout. A caller may still ask for an exact older version.
-    pub fn uses_legacy_layout(self) -> bool {
-        self.major <= 114
     }
 }
 
@@ -241,7 +216,6 @@ mod tests {
     fn platform_layouts_are_distinct() {
         assert_eq!(Platform::Linux64.cft_name(), "linux64");
         assert_eq!(Platform::LinuxArm64.cft_name(), "linux-arm64");
-        assert_eq!(Platform::MacX64.legacy_name(), "mac64");
         assert_eq!(Platform::Win64.executable_name(), "chromedriver.exe");
         assert_eq!(
             Platform::Linux64.archive_binary_path(),
@@ -251,12 +225,6 @@ mod tests {
             Platform::Win32.archive_binary_path(),
             "chromedriver-win32/chromedriver.exe"
         );
-        assert_eq!(
-            Platform::Linux64.legacy_archive_binary_path(),
-            "chromedriver"
-        );
-        assert!(ChromeVersion::new(114, 0, 0, 0).uses_legacy_layout());
-        assert!(!ChromeVersion::new(115, 0, 0, 0).uses_legacy_layout());
         assert!(ChromeVersion::new(156, 0, 1, 1).same_milestone(ChromeVersion::new(156, 9, 9, 9)));
         assert!(!ChromeVersion::new(155, 0, 1, 1).same_milestone(ChromeVersion::new(156, 0, 0, 0)));
     }

@@ -68,8 +68,8 @@ source is embedded.
 | Rust location | Responsibility |
 | --- | --- |
 | `undetected/platform.rs` | Strict four-part versions, milestone compatibility, CfT/legacy platform names, archive entry names. |
-| `undetected/manifest.rs` | Bounded parsing of CfT stable/milestone JSON and legacy `LATEST_RELEASE_*`; URL allowlists. |
-| `undetected/install.rs` | Owned, versioned ChromeDriver store; install lock; HTTPS bounded fetch; SHA-256 verification/pinning; safe ZIP extraction; exact-version check; atomic install; verified reuse; legacy layout. |
+| `undetected/manifest.rs` | Bounded parsing of CfT stable/milestone JSON; URL allowlists. |
+| `undetected/install.rs` | Owned, versioned ChromeDriver store; install lock; HTTPS bounded fetch; SHA-256 verification/pinning; safe ZIP extraction; exact-version check; atomic install; verified reuse; Chrome for Testing layout only. |
 | `undetected/patch.rs` | Bounded `{window.cdc…;}` block discovery, same-length inert replacement, idempotence, foreign-patch refusal, binary version scan, atomic rewrite. |
 | `undetected/options.rs` | Bounded options, dedicated-profile enforcement, locale, launch arguments, dotted `prefs` merge, `exit_type` repair. |
 | `undetected/chrome.rs` | Owned visible Chrome launch, ephemeral loopback DevTools port, `/json/version` identity validation, version detection, termination. |
@@ -127,8 +127,8 @@ mechanism; **not implemented** = consciously omitted, with reason.
 | `cdp.CDP` `/json` helpers | List/new/activate/close tabs, one-shot WebSocket send. | `WebDriverSession`/`WebDriverTab`; `cdp_execute` for page-level CDP commands | No public CDP object, no separate WebSocket. ChromeDriver's documented `goog/cdp/execute` (Selenium `execute_cdp_cmd` equivalent) carries input/emulation/screenshot commands. | `webdriver.rs`, `real_browser.rs`, `real_chromedriver.rs` | parity, different mechanism |
 | `reactor.Reactor` | 1-second performance-log poller. | `drain_cdp_events` | Pull-based. | `webdriver.rs` | parity, different mechanism |
 | `patcher.Patcher.auto` | Delete cached driver, fetch release, unzip, patch. | `ChromeDriverStore::install` | Reuses a verified versioned install; never deletes a working driver while another process may use it. | `install.rs` | parity, safer caching |
-| `Patcher.fetch_release_number` | Stable, milestone, legacy endpoint. | `manifest::{parse_stable, parse_milestone, parse_legacy_release}` | Same endpoints; strict bounds and milestone checks. | `manifest.rs` | parity |
-| `Patcher.fetch_package` | Build CfT/legacy ZIP URL and download. | `manifest::{cft_download_url, legacy_download_url}`, `HttpFetcher` | HTTPS allowlist, no redirects, 64 MiB cap, optional SHA-256 pin. | `manifest.rs`, `install.rs` | parity, hardened |
+| `Patcher.fetch_release_number` | Stable, milestone, legacy endpoint. | `manifest::{parse_stable, parse_milestone}` | CfT only; strict bounds and milestone checks. | `manifest.rs` | modern subset |
+| `Patcher.fetch_package` | Build CfT/legacy ZIP URL and download. | `manifest::cft_download_url`, `HttpFetcher` | HTTPS allowlist, no redirects, 64 MiB cap, optional SHA-256 pin. | `manifest.rs`, `install.rs` | modern subset, hardened |
 | `Patcher.unzip_package` | `extractall`, then move executable, chmod. | `install::extract_driver` | Extracts only the exact binary; rejects traversal, absolute paths, backslashes, symlinks, duplicates, oversized/unexpected entries; atomic install. | `install.rs` | parity, hardened |
 | `Patcher.patch_exe` | Regex-replace `{window.cdc…;}` with inert padded JS. | `patch::patch_driver` | Same functional transformation; bounded scan; own marker; refuses foreign patches; atomic rewrite. | `patch.rs` | parity |
 | `Patcher.is_binary_patched` | Search literal upstream marker. | `patch::is_patched`, `contains_version` | Uses NovaGPT’s own marker; foreign upstream patch is not executed. | `patch.rs` | parity, provenance difference |
@@ -143,8 +143,7 @@ mechanism; **not implemented** = consciously omitted, with reason.
 ## 4. Binary management
 
 - **ChromeDriver and Chrome are distinct.** NovaGPT downloads only
-  ChromeDriver from Chrome for Testing (or the legacy Google Storage layout
-  for ≤114). It discovers the installed Chrome and does not download a
+  ChromeDriver from Chrome for Testing (milestone 115 or newer). It discovers the installed Chrome and does not download a
   browser. The CLI can optionally target a milestone (`--milestone`).
 - **Version matching.** Chrome's major milestone is the compatibility
   boundary. The CfT milestone feed selects an exact driver build; the
@@ -153,14 +152,14 @@ mechanism; **not implemented** = consciously omitted, with reason.
   check".
 - **Integrity.** CfT does not publish per-ZIP SHA-256 sidecars (verified:
   `chromedriver-linux64.zip.sha256` returns HTTP 404 on 2026-11-04).
-  NovaGPT therefore (a) requires HTTPS and the two documented hosts,
+  NovaGPT therefore (a) requires HTTPS, approved CfT manifests and the CfT storage bucket,
   (b) disables redirects, (c) caps the archive at 64 MiB, (d) accepts an
   explicit archive SHA-256 pin, and (e) records the archive and patched
   binary SHA-256 at install time and re-verifies both on reuse. The patched
   binary digest, exact version string, and patch marker are checked before
   every launch.
 - **Safe extraction.** Only `chromedriver-<platform>/chromedriver[.exe]`
-  (or root `chromedriver` for legacy) is extracted. Traversal, absolute
+  is extracted. Traversal, absolute
   paths, backslashes, empty components, symlinks, duplicate expected
   entries, directories, and archive bombs above the size limits are
   rejected.
@@ -171,9 +170,7 @@ mechanism; **not implemented** = consciously omitted, with reason.
   network access.
 - **Store ownership.** The store root has its own marker. NovaGPT refuses a
   non-empty directory without that marker and refuses symlinked roots.
-- **Legacy support.** Milestones ≤114 use `LATEST_RELEASE_<n>` and the
-  legacy ZIP layout. This path is unit-tested with injected bytes; it was
-  not exercised against an old live browser.
+- **Minimum supported milestone.** Managed installation and lookup reject milestones ≤114 before network or store I/O. See [ADR 0008](decisions/0008-chrome-for-testing-only.md).
 
 ## 5. Session, tabs, recovery, and duplicate safety
 
@@ -368,7 +365,7 @@ The CLI was exercised manually against the real environment:
 | Chrome browser auto-download | Upstream discovers Chrome; NovaGPT does the same. | No browser binary management, by design. |
 | macOS/Windows execution | Linux was the original reference platform. | Windows x64 with Chrome 156 and ChromeDriver 156 now passes the managed lifecycle and the adapter's browsing path; macOS is not runtime-verified. |
 | Live authenticated ChatGPT end-to-end | No authorized account was available to this task. | Real login, Cloudflare challenge, and conversation completion remain unverified. |
-| Old ChromeDriver ≤114 live download | Legacy path unit-tested only. | URL/layout logic is covered; old binaries are not executed. |
+| Old ChromeDriver ≤114 | Deliberately unsupported. | Rejection before I/O is tested. |
 
 ## 10. Production-readiness assessment
 
@@ -380,7 +377,7 @@ reconnection, Chrome crash recovery and profile persistence. Real Chrome
 ChatGPT adapter's browsing path, including a Windows x64 run after the
 version-detection fix in section 11. It is not yet validated against a live
 authenticated ChatGPT account, the headless stealth layer is intentionally
-absent, and macOS, legacy ChromeDriver downloads and the Chrome
+absent, and macOS and the Chrome
 144+ consent-based attach flow are unverified. ChromeDriver's CDP passthrough
 is required for physical input/screenshot commands. Treat this as a
 functionally integrated but not provider-validated implementation, not as a

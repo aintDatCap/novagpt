@@ -1,6 +1,7 @@
 //! Guarded and bounded raster-image reads for MCP image content.
 use crate::{NovaError, NovaResult, WorkspaceRegistry};
-use std::{fs, io::Read};
+#[cfg(test)]
+use std::fs;
 
 const IMAGE_MAX: usize = 2 * 1024 * 1024;
 
@@ -28,22 +29,7 @@ impl WorkspaceRegistry {
     pub fn view_image(&self, id: Option<&str>, relative: &str) -> NovaResult<ImageDocument> {
         let root = self.workspace(id)?.root;
         let target = self.resolve(id, relative, false)?;
-        let metadata = fs::metadata(&target)?;
-        if !metadata.is_file() {
-            return Err(NovaError::InvalidInput(
-                "Image target must be a regular file".into(),
-            ));
-        }
-        if metadata.len() > IMAGE_MAX as u64 {
-            return Err(NovaError::TooLarge(IMAGE_MAX));
-        }
-        let mut bytes = Vec::new();
-        fs::File::open(&target)?
-            .take((IMAGE_MAX + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > IMAGE_MAX {
-            return Err(NovaError::TooLarge(IMAGE_MAX));
-        }
+        let bytes = self.guarded_read(id, &target, IMAGE_MAX)?;
         let mime_type = image_type(&bytes).ok_or_else(|| {
             NovaError::InvalidInput("Unsupported image signature; PNG/JPEG/GIF/WebP only".into())
         })?;
