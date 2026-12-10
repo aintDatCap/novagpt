@@ -121,9 +121,9 @@ pub(super) fn map_browser(error: BrowserError) -> BackendFailure {
         BrowserError::InteractionBlocked => BackendFailure::Blocked(
             "ChatGPT tab could not be made visible and focused; no prompt submitted",
         ),
-        BrowserError::SendUnavailable => BackendFailure::Blocked(
-            "ChatGPT send control stayed unavailable after previous submission; coding task NOT sent",
-        ),
+        BrowserError::SendUnavailable => {
+            BackendFailure::Blocked("ChatGPT send control stayed unavailable; coding task NOT sent")
+        }
         BrowserError::AmbiguousSubmission => BackendFailure::Uncertain(
             "Chrome disconnected after possible submission; no prompt replay. Authenticated callbacks remain available",
         ),

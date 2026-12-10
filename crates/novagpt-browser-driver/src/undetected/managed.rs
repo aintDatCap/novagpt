@@ -503,6 +503,9 @@ async fn create_session(
     });
     let mut capabilities = json!({
         "browserName": "chrome",
+        // Wait for the DOM, not unrelated subresources. Composer readiness
+        // is checked separately by the ChatGPT adapter.
+        "pageLoadStrategy": "eager",
         "goog:chromeOptions": chrome_options,
         // Browser logs power the dedicated browsing console. They stay in
         // memory, are redacted, and are never written to audit records.

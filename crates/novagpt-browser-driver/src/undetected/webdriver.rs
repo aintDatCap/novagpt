@@ -88,7 +88,13 @@ impl WebDriverClient {
         if let Some(body) = body {
             request = request.body(serde_json::to_vec(&body).map_err(|_| UpstreamError::Protocol)?);
         }
-        let response = request.send().await.map_err(|_| UpstreamError::WebDriver)?;
+        let response = request.send().await.map_err(|error| {
+            if error.is_timeout() {
+                UpstreamError::Timeout
+            } else {
+                UpstreamError::WebDriver
+            }
+        })?;
         let status = response.status();
         let value = read_json(response, MAX_RESPONSE_BYTES).await?;
         if !status.is_success() {
@@ -126,6 +132,7 @@ fn map_w3c_error(status: StatusCode, value: &Value) -> UpstreamError {
     }
     match code {
         "no such window" => UpstreamError::TabClosed,
+        "timeout" | "script timeout" => UpstreamError::Timeout,
         "invalid argument" | "invalid selector" => UpstreamError::InvalidConfig,
         "unknown command" | "unsupported operation" => UpstreamError::WebDriver,
         _ => UpstreamError::WebDriver,
@@ -302,15 +309,24 @@ impl WebDriverSession {
         if self.inner.closed.load(Ordering::Acquire) {
             return Err(UpstreamError::SessionExpired);
         }
-        let value = self
-            .inner
-            .client
-            .command(
-                Method::POST,
-                &format!("/session/{}/window/new", self.inner.id),
-                Some(json!({"type":"tab"})),
-            )
-            .await?;
+        let path = format!("/session/{}/window/new", self.inner.id);
+        let create = || {
+            self.inner
+                .client
+                .command(Method::POST, &path, Some(json!({"type":"tab"})))
+        };
+        let value = match create().await {
+            Err(UpstreamError::TabClosed) => {
+                // ChromeDriver keeps the last selected handle after closing
+                // that tab. Recover using a surviving owned window, without
+                // restarting the shared session or navigating another tab.
+                let handles = self.handles().await?;
+                let handle = handles.into_iter().next().ok_or(UpstreamError::TabClosed)?;
+                self.tab(handle).switch_locked().await?;
+                create().await?
+            }
+            result => result?,
+        };
         let handle = value["handle"]
             .as_str()
             .ok_or(UpstreamError::Protocol)?
@@ -1091,6 +1107,9 @@ mod tests {
             return (200, json!({"value": state.handles.clone()}));
         }
         if method == "POST" && path.ends_with("/window/new") {
+            if !state.handles.contains(&state.current) {
+                return (404, json!({"value":{"error":"no such window"}}));
+            }
             state.next_handle += 1;
             let handle = format!("{:032x}", state.next_handle + 0xaa);
             state.handles.push(handle.clone());
@@ -1246,6 +1265,35 @@ mod tests {
         assert!(state.events.iter().any(|event| event.starts_with("new:")));
         assert_eq!(state.closed_sessions, 0);
         mock.abort();
+    }
+
+    #[tokio::test]
+    async fn new_tab_recovers_after_current_tab_is_closed_without_reconnect() {
+        let (port, state, mock) = spawn_mock(false).await;
+        let session = test_session(port).await;
+        let first = session.first_tab().await.expect("first");
+        let closed = session.new_tab().await.expect("second");
+        closed.close().await.expect("close current");
+        let replacement = session.new_tab().await.expect("new after close");
+        assert_ne!(replacement.handle(), closed.handle());
+        assert_eq!(session.handles().await.expect("handles").len(), 2);
+        let state = state.lock().await;
+        assert!(state.handles.contains(&first.handle().to_owned()));
+        assert_eq!(state.closed_sessions, 0);
+        mock.abort();
+    }
+
+    #[test]
+    fn webdriver_timeouts_are_not_session_failures() {
+        for code in ["timeout", "script timeout"] {
+            assert_eq!(
+                map_w3c_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &json!({"value":{"error":code}})
+                ),
+                UpstreamError::Timeout
+            );
+        }
     }
 
     #[tokio::test]

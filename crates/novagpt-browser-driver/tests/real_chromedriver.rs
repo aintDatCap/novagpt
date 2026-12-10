@@ -40,9 +40,19 @@ async fn local_fixture() -> (String, JoinHandle<()>) {
             tokio::spawn(async move {
                 let mut request = [0u8; 4096];
                 let _ = timeout(Duration::from_secs(5), socket.read(&mut request)).await;
+                let path = String::from_utf8_lossy(&request);
+                if path.starts_with("GET /slow-image ") {
+                    tokio::time::sleep(Duration::from_secs(12)).await;
+                }
+                let slow_page = HTML.replace("</body>", "<img src='/slow-image'></body>");
+                let html = if path.starts_with("GET /slow-page ") {
+                    slow_page.as_str()
+                } else {
+                    HTML
+                };
                 let body = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{HTML}",
-                    HTML.len()
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                    html.len()
                 );
                 let _ = socket.write_all(body.as_bytes()).await;
             });
@@ -101,6 +111,26 @@ async fn real_managed_chromedriver_tabs_profile_reconnect_and_screenshot() {
         assert_eq!(output.text().await.expect("text"), "managed-input");
         let screenshot = first.screenshot().await.expect("screenshot");
         assert!(screenshot.starts_with(b"\x89PNG"));
+
+        // A slow image must not hold tab creation hostage after DOM readiness.
+        let slow_tab = timeout(
+            Duration::from_secs(6),
+            driver.new_tab(&format!("{fixture_url}slow-page")),
+        )
+        .await
+        .expect("navigation must not wait for the slow image")
+        .expect("slow resource tab");
+        assert_eq!(
+            slow_tab
+                .find("#title")
+                .await
+                .expect("ready DOM")
+                .text()
+                .await
+                .expect("title"),
+            "Managed driver fixture"
+        );
+        slow_tab.close().await.expect("close slow tab");
 
         // Four isolated tabs driven concurrently. Every command is switched to
         // the caller's handle under one session lock.

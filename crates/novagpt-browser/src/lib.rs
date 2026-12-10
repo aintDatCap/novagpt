@@ -269,9 +269,6 @@ struct Page {
     // Permanent tab history: never recreate an already-used conversation if
     // its driver target becomes unavailable, even after the poller resets.
     ever_submitted: AtomicBool,
-    // Once this page has shown an actual Send button, its later absence is
-    // treated as a busy/disabled composer, not as permission to press Enter.
-    send_button_seen: AtomicBool,
     // A challenge observed in this attempt must suppress automatic recovery.
     verification_seen: AtomicBool,
     // The first prompt was composed while the tab was still on the designated
@@ -452,20 +449,6 @@ impl Page {
         } else {
             self.transport
                 .click_at(x, y)
-                .await
-                .map_err(BrowserError::from)
-        }
-    }
-
-    async fn press_enter(&self) -> Result<(), BrowserError> {
-        if let Some(target) = &self.background {
-            target.commands(&[
-                ("Input.dispatchKeyEvent", json!({"type":"keyDown","key":"Enter","code":"Enter","windowsVirtualKeyCode":13})),
-                ("Input.dispatchKeyEvent", json!({"type":"keyUp","key":"Enter","code":"Enter","windowsVirtualKeyCode":13})),
-            ]).await.map(|_| ()).map_err(BrowserError::from)
-        } else {
-            self.transport
-                .press_enter()
                 .await
                 .map_err(BrowserError::from)
         }
@@ -1054,7 +1037,6 @@ impl ChatGptBrowser {
             cancelled: AtomicBool::new(false),
             submission_attempted: AtomicBool::new(false),
             ever_submitted: AtomicBool::new(false),
-            send_button_seen: AtomicBool::new(false),
             verification_seen: AtomicBool::new(false),
             project_confirmed: AtomicBool::new(conversation),
             send_lock: Mutex::new(()),
@@ -1770,12 +1752,8 @@ impl ChatGptBrowser {
             // is only sent when the button is the topmost element at its own
             // centre, so a challenge overlay or dialog cannot be clicked
             // blindly.
-            // A Send button already used in this tab must reappear before
-            // another submission. After an earlier message, a missing
-            // button can mean that ChatGPT is STILL processing the prior turn,
-            // even when its Stop control is absent. Never treat that as a
-            // fallback invitation to press Enter into a busy composer.
-            let mut obscured = false;
+            // The first turn can also render a disabled or missing Send control
+            // while the composer hydrates. Never guess that Enter submits.
             let send_ready_deadline = Instant::now() + Duration::from_secs(45);
             let mut attempts = 0;
             let button = loop {
@@ -1794,14 +1772,9 @@ impl ChatGptBrowser {
                     ))
                     .await?;
                 if candidate.is_object() {
-                    obscured = candidate["clear"] != true;
                     break candidate;
                 }
                 attempts += 1;
-                if !page.send_button_seen.load(Ordering::Acquire) && attempts >= 8 {
-                    // Some layouts genuinely have no Send button at all.
-                    break Value::Null;
-                }
                 if Instant::now() >= send_ready_deadline {
                     page.diagnostic("send_control_unavailable", "").await;
                     return Err(BrowserError::SendUnavailable);
@@ -1820,29 +1793,20 @@ impl ChatGptBrowser {
             if page.cancelled.load(Ordering::Acquire) {
                 return Err(BrowserError::Cancelled);
             }
-            if obscured {
+            if button["clear"] != true {
                 page.diagnostic("send_button_obscured", "").await;
                 return Err(BrowserError::InteractionBlocked);
             }
             page.require_send_focus().await?;
-            if let (Some(x), Some(y)) = (button["x"].as_f64(), button["y"].as_f64()) {
-                page.send_button_seen.store(true, Ordering::Release);
-                page.diagnostic("send_button_found", "").await;
-                // ChromeDriver can fail after the first event with unknown outcome.
-                page.submission_attempted.store(true, Ordering::Release);
-                page.ever_submitted.store(true, Ordering::Release);
-                page.click_at(x, y).await?;
-                page.diagnostic("send_mouse_dispatched", "").await;
-            } else {
-                page.diagnostic("send_button_missing_enter_fallback", "")
-                    .await;
-                // The send button is absent in some ChatGPT layouts; Enter is
-                // the fallback after filling the editor.
-                page.submission_attempted.store(true, Ordering::Release);
-                page.ever_submitted.store(true, Ordering::Release);
-                page.press_enter().await?;
-                page.diagnostic("send_enter_dispatched", "").await;
-            }
+            let (Some(x), Some(y)) = (button["x"].as_f64(), button["y"].as_f64()) else {
+                return Err(BrowserError::SendUnavailable);
+            };
+            page.diagnostic("send_button_found", "").await;
+            // ChromeDriver can fail after the first event with unknown outcome.
+            page.submission_attempted.store(true, Ordering::Release);
+            page.ever_submitted.store(true, Ordering::Release);
+            page.click_at(x, y).await?;
+            page.diagnostic("send_mouse_dispatched", "").await;
             // The prompt was composed on this page; later turns of the same
             // conversation stay on /c/... and need no project check.
             page.project_confirmed.store(true, Ordering::Release);
@@ -2526,6 +2490,7 @@ mod tests {
         inserted_text: String,
         keys: usize,
         shift_enters: usize,
+        submit_enters: usize,
         not_visible: bool,
         not_focused: bool,
         obscured: bool,
@@ -2838,6 +2803,8 @@ mod tests {
                             if params["modifiers"].as_u64() == Some(8) {
                                 state.shift_enters += 1;
                                 state.inserted_text.push('\n');
+                            } else {
+                                state.submit_enters += 1;
                             }
                         } else if let Some(text) = params["text"].as_str() {
                             state.inserted_text.push_str(text);
@@ -2976,7 +2943,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn send_waits_for_known_control_instead_of_enter_during_previous_turn() {
+    async fn first_send_waits_for_delayed_control_instead_of_enter() {
         let (port, state, server) = spawn_mock().await;
         {
             let mut mock = state.lock().await;
@@ -2985,18 +2952,17 @@ mod tests {
         }
         let browser = ChatGptBrowser::with_test_session(test_session(port).await);
         browser.open("agent-sendwait").await.expect("open");
-        // A prior confirmed Send button prevents Enter fallback on the
-        // existing conversation when the UI is temporarily busy.
-        let page = browser.page("agent-sendwait").await.expect("page");
-        page.send_button_seen.store(true, Ordering::Release);
         let child = browser.clone();
         let sending =
-            tokio::spawn(async move { child.send("agent-sendwait", "Read only follow-up").await });
-        tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::spawn(
+                async move { child.send("agent-sendwait", "Read only first prompt").await },
+            );
+        tokio::time::sleep(Duration::from_millis(2300)).await;
         {
             let mock = state.lock().await;
             assert_eq!(mock.clicks, 0);
-            assert!(!mock.reply_ready, "missing Send cannot submit by Enter");
+            assert_eq!(mock.submit_enters, 0, "missing Send cannot submit by Enter");
+            assert!(!mock.reply_ready);
         }
         state.lock().await.send_missing = false;
         let reply = timeout(Duration::from_secs(8), sending)
@@ -3535,7 +3501,6 @@ mod tests {
                 cancelled: AtomicBool::new(false),
                 submission_attempted: AtomicBool::new(true),
                 ever_submitted: AtomicBool::new(true),
-                send_button_seen: AtomicBool::new(false),
                 verification_seen: AtomicBool::new(false),
                 project_confirmed: AtomicBool::new(false),
                 send_lock: Mutex::new(()),
@@ -3801,7 +3766,6 @@ mod tests {
                 cancelled: AtomicBool::new(false),
                 submission_attempted: AtomicBool::new(false),
                 ever_submitted: AtomicBool::new(true),
-                send_button_seen: AtomicBool::new(true),
                 verification_seen: AtomicBool::new(false),
                 project_confirmed: AtomicBool::new(false),
                 send_lock: Mutex::new(()),
@@ -3841,7 +3805,6 @@ mod tests {
                 cancelled: AtomicBool::new(false),
                 submission_attempted: AtomicBool::new(false),
                 ever_submitted: AtomicBool::new(false),
-                send_button_seen: AtomicBool::new(false),
                 verification_seen: AtomicBool::new(true),
                 project_confirmed: AtomicBool::new(false),
                 send_lock: Mutex::new(()),
