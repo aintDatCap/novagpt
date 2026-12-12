@@ -120,8 +120,14 @@ impl History {
             r.id == info.id
                 && (r.epoch > info.epoch
                     || (r.epoch == info.epoch
-                        && !matches!(r.state, AgentState::Running | AgentState::Waiting)
-                        && matches!(info.state, AgentState::Running | AgentState::Waiting)))
+                        && !matches!(
+                            r.state,
+                            AgentState::Queued | AgentState::Running | AgentState::Waiting
+                        )
+                        && matches!(
+                            info.state,
+                            AgentState::Queued | AgentState::Running | AgentState::Waiting
+                        )))
         }) {
             return Ok(());
         }
@@ -158,7 +164,10 @@ impl History {
 }
 impl Record {
     fn recovered(&self) -> AgentInfo {
-        let interrupted = matches!(self.state, AgentState::Running | AgentState::Waiting);
+        let interrupted = matches!(
+            self.state,
+            AgentState::Queued | AgentState::Running | AgentState::Waiting
+        );
         AgentInfo {
             id: self.id.clone(), workspace_id: self.workspace_id.clone(), role: self.role,
             state: if interrupted { AgentState::Failed } else { self.state },
@@ -166,7 +175,7 @@ impl Record {
             result: None,
             error: Some(if interrupted { "Execution interrupted by server restart; verify workspace and start a new worker. No automatic replay." } else { "Historical metadata only; result and credentials were not persisted." }.into()),
             external_conversation: None, untrusted: true, patches_applied: 0, patched_paths: Vec::new(),
-            files_created: 0, created_paths: Vec::new(), epoch: self.epoch, activity_sequence: 0,
+            files_created: 0, created_paths: Vec::new(), epoch: self.epoch, activity_sequence: 0, last_activity_unix_ms: None, waiting_reason: None, queue_wait_ms: None, startup_gate_wait_ms: None,
         }
     }
 }

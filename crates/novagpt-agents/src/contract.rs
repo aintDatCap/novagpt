@@ -62,6 +62,9 @@ pub enum AgentRole {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentLogStage {
     Created,
+    Queued,
+    Admitted,
+    WatchdogExpired,
     HistoryWriteFailed,
     BrowserCreated,
     BrowserCreateFailed,
@@ -80,6 +83,9 @@ impl AgentLogStage {
         match self {
             Self::HistoryWriteFailed => "agent_history_write_failed",
             Self::Created => "agent_created",
+            Self::Queued => "agent_queued",
+            Self::Admitted => "agent_admitted",
+            Self::WatchdogExpired => "agent_watchdog_expired",
             Self::BrowserCreated => "agent_browser_created",
             Self::BrowserCreateFailed => "agent_browser_create_failed",
             Self::BrowserReplyReceived => "agent_browser_reply_received",
@@ -102,6 +108,7 @@ impl AgentLogStage {
                 | Self::BrowserReplyUncertain
                 | Self::BrowserReplyBlocked
                 | Self::BrowserReplyManual
+                | Self::WatchdogExpired
                 | Self::Failed
         )
     }
@@ -110,11 +117,19 @@ impl AgentLogStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentState {
+    Queued,
     Running,
     Waiting,
     Completed,
     Failed,
     Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentWaitingReason {
+    ManualAction,
+    BrowserUncertain,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -164,6 +179,12 @@ pub struct AgentInfo {
     pub epoch: u64,
     /// Last accepted activity cursor, monotonically increasing across runs.
     pub activity_sequence: u64,
+    pub last_activity_unix_ms: Option<u64>,
+    pub waiting_reason: Option<AgentWaitingReason>,
+    /// Monotonic duration in the admission queue (zero for immediate admission).
+    pub queue_wait_ms: Option<u64>,
+    /// Time awaiting the serialized tab creation/submission gate.
+    pub startup_gate_wait_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

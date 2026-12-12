@@ -143,7 +143,7 @@ impl AgentManager {
         let update = timeout(Duration::from_secs(max_wait_seconds), async {
             loop {
                 let agent = self.result(id).await?;
-                if agent.state != AgentState::Running {
+                if !matches!(agent.state, AgentState::Queued | AgentState::Running) {
                     return Ok::<_, AgentError>(agent);
                 }
                 updates.changed().await.map_err(|_| AgentError::Backend)?;
@@ -154,7 +154,7 @@ impl AgentManager {
             Ok(result) => (result?, false),
             Err(_) => {
                 let agent = self.result(id).await?;
-                let timed_out = agent.state == AgentState::Running;
+                let timed_out = matches!(agent.state, AgentState::Queued | AgentState::Running);
                 (agent, timed_out)
             }
         };

@@ -243,3 +243,68 @@ async fn real_managed_chromedriver_tabs_profile_reconnect_and_screenshot() {
     fixture_task.abort();
     result
 }
+
+#[tokio::test]
+#[ignore = "requires installed Chrome and a desktop session"]
+async fn real_cdp_concurrency_matrix() {
+    use novagpt_browser_driver::undetected::BackgroundTarget;
+    use tokio::task::JoinSet;
+
+    let chrome = novagpt_browser_driver::discover_chrome(None).expect("real Chrome");
+    let root = tempfile::tempdir().expect("disposable parent");
+    let store_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/novagpt-chromedriver-store");
+    let store = ChromeDriverStore::new(&store_root).expect("driver store");
+    let driver = UndetectedChrome::launch(ManagedConfig::new(
+        chrome,
+        root.path().join("dedicated-profile"),
+        DriverChoice::Install(std::sync::Arc::new(store)),
+    ))
+    .await
+    .expect("managed Chrome launch");
+    let (url, fixture) = local_fixture().await;
+    let mut tabs = Vec::new();
+    let mut targets = Vec::new();
+    for index in 0..12 {
+        let tab = driver.new_tab(&url).await.expect("isolated tab");
+        let target = BackgroundTarget::new(driver.debug_port(), tab.handle()).expect("target");
+        target
+            .evaluate(&format!("globalThis.novagptFixtureWorker = {index}"))
+            .await
+            .expect("initialize marker");
+        tabs.push(tab);
+        targets.push(target);
+    }
+    for count in [1, 2, 4, 6, 8, 12] {
+        let start = std::time::Instant::now();
+        let mut jobs = JoinSet::new();
+        for (index, target) in targets.iter().take(count).cloned().enumerate() {
+            jobs.spawn(async move {
+                for _ in 0..5 {
+                    let marker = target
+                        .evaluate("globalThis.novagptFixtureWorker")
+                        .await
+                        .unwrap();
+                    assert_eq!(marker, serde_json::json!(index));
+                }
+            });
+        }
+        timeout(Duration::from_secs(30), async {
+            while let Some(result) = jobs.join_next().await {
+                result.expect("isolated worker reads");
+            }
+        })
+        .await
+        .expect("bounded concurrent reads");
+        println!(
+            "{count} targets: {} reads in {} ms",
+            count * 5,
+            start.elapsed().as_millis()
+        );
+    }
+    for tab in tabs {
+        tab.close().await.expect("close disposable tab");
+    }
+    driver.shutdown().await;
+    fixture.abort();
+}

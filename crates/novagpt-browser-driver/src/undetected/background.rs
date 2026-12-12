@@ -6,9 +6,17 @@ use futures_util::{SinkExt, StreamExt};
 use reqwest::{Client, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::time::{Duration, timeout};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as CacheMutex},
+};
+use tokio::{
+    net::TcpStream,
+    sync::Mutex,
+    time::{Duration, timeout},
+};
 use tokio_tungstenite::{
-    connect_async_with_config,
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
@@ -17,6 +25,80 @@ use super::UpstreamError;
 const MAX_TARGETS_BYTES: usize = 128 * 1024;
 const MAX_REPLY_BYTES: usize = 1024 * 1024;
 const MAX_EXPRESSION_BYTES: usize = 256 * 1024;
+const MAX_CACHED_TARGETS: usize = 64;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+
+type CdpSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type TargetSlot = Arc<Mutex<Option<CdpConnection>>>;
+type TargetCache = Arc<CacheMutex<HashMap<String, TargetSlot>>>;
+
+struct CdpConnection {
+    socket: CdpSocket,
+    next_id: u64,
+}
+
+impl CdpConnection {
+    async fn connect(ws: String) -> Result<Self, UpstreamError> {
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_REPLY_BYTES))
+            .max_frame_size(Some(MAX_REPLY_BYTES));
+        let (socket, _) = timeout(
+            CONNECT_TIMEOUT,
+            connect_async_with_config(ws, Some(config), false),
+        )
+        .await
+        .map_err(|_| UpstreamError::Timeout)?
+        .map_err(|_| UpstreamError::WebDriver)?;
+        Ok(Self { socket, next_id: 1 })
+    }
+
+    async fn command(&mut self, method: &str, params: &Value) -> Result<Value, UpstreamError> {
+        let id = self.next_id;
+        self.next_id = id.checked_add(1).ok_or(UpstreamError::Protocol)?;
+        let request = json!({"id":id,"method":method,"params":params});
+        // Bound both the write and the entire response loop, including events.
+        timeout(COMMAND_TIMEOUT, async {
+            self.socket
+                .send(Message::Text(request.to_string().into()))
+                .await
+                .map_err(|_| UpstreamError::WebDriver)?;
+            while let Some(frame) = self.socket.next().await {
+                let frame = frame.map_err(|error| match error {
+                    tokio_tungstenite::tungstenite::Error::Capacity(_) => UpstreamError::TooLarge,
+                    _ => UpstreamError::Protocol,
+                })?;
+                match frame {
+                    Message::Text(text) => {
+                        if text.len() > MAX_REPLY_BYTES {
+                            return Err(UpstreamError::TooLarge);
+                        }
+                        let value: Value =
+                            serde_json::from_str(&text).map_err(|_| UpstreamError::Protocol)?;
+                        if value["id"] == json!(id) {
+                            if value.get("error").is_some() {
+                                return Err(UpstreamError::Protocol);
+                            }
+                            return Ok(value["result"].clone());
+                        }
+                    }
+                    Message::Ping(_) => {
+                        // Tungstenite queues the pong automatically.
+                        self.socket
+                            .flush()
+                            .await
+                            .map_err(|_| UpstreamError::WebDriver)?;
+                    }
+                    Message::Close(_) => return Err(UpstreamError::WebDriver),
+                    _ => {}
+                }
+            }
+            Err(UpstreamError::WebDriver)
+        })
+        .await
+        .map_err(|_| UpstreamError::Timeout)?
+    }
+}
 
 #[derive(Clone)]
 pub struct BackgroundTarget {
@@ -29,6 +111,7 @@ pub struct BackgroundTarget {
 pub struct CdpEndpoint {
     port: u16,
     http: Client,
+    connections: TargetCache,
 }
 
 #[derive(Debug, Deserialize)]
@@ -55,7 +138,11 @@ impl CdpEndpoint {
             .timeout(Duration::from_secs(5))
             .build()
             .map_err(|_| UpstreamError::Protocol)?;
-        Ok(Self { port, http })
+        Ok(Self {
+            port,
+            http,
+            connections: Arc::new(CacheMutex::new(HashMap::new())),
+        })
     }
 
     pub async fn targets(&self) -> Result<Vec<CdpTarget>, UpstreamError> {
@@ -85,6 +172,30 @@ impl CdpEndpoint {
         Ok(expected)
     }
 
+    /// Endpoint clones share a bounded cache; independent target I/O never
+    /// holds the cache lock. A slot in use (including lock waiters) cannot
+    /// be evicted, so there is at most one active batch per target.
+    fn target_slot(&self, id: &str) -> Result<TargetSlot, UpstreamError> {
+        let mut cache = self
+            .connections
+            .lock()
+            .map_err(|_| UpstreamError::Protocol)?;
+        if let Some(slot) = cache.get(id) {
+            return Ok(Arc::clone(slot));
+        }
+        if cache.len() >= MAX_CACHED_TARGETS {
+            let idle = cache
+                .iter()
+                .find(|(_, slot)| Arc::strong_count(slot) == 1)
+                .map(|(key, _)| key.clone())
+                .ok_or(UpstreamError::Timeout)?;
+            cache.remove(&idle);
+        }
+        let slot = Arc::new(Mutex::new(None));
+        cache.insert(id.to_owned(), Arc::clone(&slot));
+        Ok(slot)
+    }
+
     /// Commands are ordered on one CDP socket. The target is immutable and
     /// independently selected; worker A cannot change worker B's tab.
     async fn commands_for(
@@ -109,53 +220,25 @@ impl CdpEndpoint {
                 return Err(UpstreamError::Protocol);
             }
         }
+        // Validate even on a cache hit: the caller's current target record
+        // must authorize exactly this page and loopback endpoint.
         let ws = self.websocket(target)?;
-        let config = WebSocketConfig::default()
-            .max_message_size(Some(MAX_REPLY_BYTES))
-            .max_frame_size(Some(MAX_REPLY_BYTES));
-        let (mut socket, _) = timeout(
-            Duration::from_secs(5),
-            connect_async_with_config(ws, Some(config), false),
-        )
-        .await
-        .map_err(|_| UpstreamError::Timeout)?
-        .map_err(|_| UpstreamError::WebDriver)?;
-        let mut results = Vec::with_capacity(requests.len());
-        for (index, (method, params)) in requests.iter().enumerate() {
-            let id = index + 1;
-            let request = json!({"id":id,"method":method,"params":params});
-            socket
-                .send(Message::Text(request.to_string().into()))
-                .await
-                .map_err(|_| UpstreamError::WebDriver)?;
-            let response = timeout(Duration::from_secs(15), async {
-                while let Some(frame) = socket.next().await {
-                    let frame = frame.map_err(|error| match error {
-                        tokio_tungstenite::tungstenite::Error::Capacity(_) => {
-                            UpstreamError::TooLarge
-                        }
-                        _ => UpstreamError::Protocol,
-                    })?;
-                    if let Message::Text(text) = frame {
-                        if text.len() > MAX_REPLY_BYTES {
-                            return Err(UpstreamError::TooLarge);
-                        }
-                        let value: Value =
-                            serde_json::from_str(&text).map_err(|_| UpstreamError::Protocol)?;
-                        if value["id"] == json!(id) {
-                            if value.get("error").is_some() {
-                                return Err(UpstreamError::Protocol);
-                            }
-                            return Ok(value["result"].clone());
-                        }
-                    }
-                }
-                Err(UpstreamError::WebDriver)
-            })
+        let slot = self.target_slot(&target.id)?;
+        let mut stored = timeout(COMMAND_TIMEOUT, slot.lock())
             .await
-            .map_err(|_| UpstreamError::Timeout)??;
-            results.push(response);
+            .map_err(|_| UpstreamError::Timeout)?;
+        // Move the socket out before any fallible/cancellable I/O. Only a
+        // successful complete batch returns it to the slot. Dropping this
+        // future after a possible write closes the socket, never replays it.
+        let mut connection = match stored.take() {
+            Some(connection) => connection,
+            None => CdpConnection::connect(ws).await?,
+        };
+        let mut results = Vec::with_capacity(requests.len());
+        for (method, params) in requests {
+            results.push(connection.command(method, params).await?);
         }
+        *stored = Some(connection);
         Ok(results)
     }
 
@@ -247,6 +330,356 @@ pub fn valid_target_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mock_target(port: u16, id: &str) -> CdpTarget {
+        CdpTarget {
+            id: id.into(),
+            kind: "page".into(),
+            title: String::new(),
+            url: String::new(),
+            websocket: Some(format!("ws://127.0.0.1:{port}/devtools/page/{id}")),
+        }
+    }
+
+    async fn receive_request<S>(socket: &mut WebSocketStream<S>) -> Value
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let frame = socket.next().await.expect("request").expect("frame");
+        serde_json::from_str(frame.to_text().expect("text")).expect("JSON")
+    }
+
+    async fn send_result<S>(socket: &mut WebSocketStream<S>, request: &Value, result: Value)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        socket
+            .send(Message::Text(
+                json!({"id":request["id"],"result":result})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .expect("reply");
+    }
+
+    #[tokio::test]
+    async fn persistent_connections_isolate_concurrent_targets() {
+        use tokio::{net::TcpListener, sync::Barrier, task::JoinSet};
+        use tokio_tungstenite::{
+            accept_hdr_async,
+            tungstenite::handshake::server::{Callback, ErrorResponse, Request, Response},
+        };
+
+        struct CaptureTarget<'a>(&'a mut String);
+
+        impl Callback for CaptureTarget<'_> {
+            fn on_request(
+                self,
+                request: &Request,
+                response: Response,
+            ) -> Result<Response, ErrorResponse> {
+                *self.0 = request
+                    .uri()
+                    .path()
+                    .strip_prefix("/devtools/page/")
+                    .unwrap()
+                    .to_owned();
+                Ok(response)
+            }
+        }
+
+        for count in [1, 2, 4, 6, 8, 12] {
+            timeout(Duration::from_secs(10), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let barrier = Arc::new(Barrier::new(count));
+                let server = async {
+                    let mut sockets = JoinSet::new();
+                    for _ in 0..count {
+                        let (stream, _) = listener.accept().await.unwrap();
+                        let barrier = Arc::clone(&barrier);
+                        sockets.spawn(async move {
+                            let mut target_id = String::new();
+                            let mut socket =
+                                accept_hdr_async(stream, CaptureTarget(&mut target_id))
+                                    .await
+                                    .unwrap();
+                            assert!(valid_target_id(&target_id));
+                            for expected_id in 1..=3 {
+                                let request = receive_request(&mut socket).await;
+                                assert_eq!(request["id"], json!(expected_id));
+                                assert_eq!(request["params"]["target"], target_id);
+                                barrier.wait().await;
+                                send_result(&mut socket, &request, json!(target_id)).await;
+                            }
+                        });
+                    }
+                    while let Some(result) = sockets.join_next().await {
+                        result.unwrap();
+                    }
+                };
+                let endpoint = CdpEndpoint::new(port).unwrap();
+                let clients = futures_util::future::join_all((0..count).map(|index| {
+                    let endpoint = endpoint.clone();
+                    async move {
+                        let id = format!("{index:04X}");
+                        let mut target = mock_target(port, &id);
+                        let requests = [
+                            ("Fixture.first", json!({"target":id})),
+                            ("Fixture.second", json!({"target":id})),
+                        ];
+                        assert_eq!(
+                            endpoint.commands_for(&target, &requests).await.unwrap(),
+                            vec![json!(id), json!(id)],
+                        );
+                        target.websocket =
+                            Some(format!("ws://127.0.0.1:{port}/devtools/page/FFFF"));
+                        assert_eq!(
+                            endpoint.commands_for(&target, &requests).await.unwrap_err(),
+                            UpstreamError::Protocol,
+                        );
+                        target = mock_target(port, &id);
+                        assert_eq!(
+                            endpoint
+                                .clone()
+                                .commands_for(&target, &[("Fixture.third", json!({"target":id}))])
+                                .await
+                                .unwrap(),
+                            vec![json!(id)],
+                        );
+                    }
+                }));
+                tokio::join!(server, clients);
+            })
+            .await
+            .unwrap_or_else(|_| panic!("concurrency fixture stalled at {count} targets"));
+        }
+    }
+
+    #[tokio::test]
+    async fn disconnected_batch_is_not_replayed_and_next_command_reconnects() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let warm = receive_request(&mut socket).await;
+                send_result(&mut socket, &warm, json!("warm")).await;
+                let mutation = receive_request(&mut socket).await;
+                assert_eq!(mutation["id"], 2);
+                assert_eq!(mutation["method"], "Fixture.mutate");
+                // The operation may have executed, but its response is lost.
+                drop(socket);
+
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let next = receive_request(&mut socket).await;
+                assert_eq!(next["id"], 1);
+                assert_eq!(next["method"], "Fixture.next");
+                send_result(&mut socket, &next, json!("fresh")).await;
+            };
+            let client = async {
+                let endpoint = CdpEndpoint::new(port).unwrap();
+                let target = mock_target(port, "ABCD");
+                endpoint
+                    .commands_for(&target, &[("Fixture.warm", json!({}))])
+                    .await
+                    .unwrap();
+                assert!(
+                    endpoint
+                        .commands_for(
+                            &target,
+                            &[
+                                ("Fixture.mutate", json!({"value":1})),
+                                ("Fixture.mutate", json!({"value":2})),
+                            ]
+                        )
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    endpoint
+                        .commands_for(&target, &[("Fixture.next", json!({}))])
+                        .await
+                        .unwrap(),
+                    vec![json!("fresh")],
+                );
+            };
+            tokio::join!(server, client);
+        })
+        .await
+        .expect("disconnect fixture deadline");
+    }
+
+    #[tokio::test]
+    async fn cancelling_in_flight_command_discards_socket_and_releases_target() {
+        use tokio::{net::TcpListener, sync::oneshot};
+        use tokio_tungstenite::accept_async;
+
+        timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (sent, received) = oneshot::channel();
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let mutation = receive_request(&mut socket).await;
+                assert_eq!(mutation["method"], "Fixture.mutate");
+                sent.send(()).unwrap();
+                assert!(matches!(socket.next().await, None | Some(Err(_))));
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let next = receive_request(&mut socket).await;
+                assert_eq!(next["id"], 1);
+                assert_eq!(next["method"], "Fixture.next");
+                send_result(&mut socket, &next, json!("fresh")).await;
+            };
+            let client = async {
+                let endpoint = CdpEndpoint::new(port).unwrap();
+                let clone = endpoint.clone();
+                let request = tokio::spawn(async move {
+                    clone
+                        .commands_for(
+                            &mock_target(port, "ABCD"),
+                            &[("Fixture.mutate", json!({"value":1}))],
+                        )
+                        .await
+                });
+                received.await.unwrap();
+                request.abort();
+                assert!(request.await.unwrap_err().is_cancelled());
+                assert_eq!(
+                    endpoint
+                        .commands_for(&mock_target(port, "ABCD"), &[("Fixture.next", json!({}))])
+                        .await
+                        .unwrap(),
+                    vec![json!("fresh")],
+                );
+            };
+            tokio::join!(server, client);
+        })
+        .await
+        .expect("cancellation fixture deadline");
+    }
+
+    #[tokio::test]
+    async fn concurrent_batches_for_one_target_do_not_interleave() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        timeout(Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                for first_id in [1, 3] {
+                    let first = receive_request(&mut socket).await;
+                    let group = first["params"]["group"].clone();
+                    assert_eq!(first["id"], first_id);
+                    assert_eq!(first["method"], "Fixture.begin");
+                    send_result(&mut socket, &first, group.clone()).await;
+                    let second = receive_request(&mut socket).await;
+                    assert_eq!(second["id"], first_id + 1);
+                    assert_eq!(second["method"], "Fixture.end");
+                    assert_eq!(second["params"]["group"], group);
+                    send_result(&mut socket, &second, group).await;
+                }
+            };
+            let endpoint = CdpEndpoint::new(port).unwrap();
+            let clients = futures_util::future::join_all((0..2).map(|group| {
+                let endpoint = endpoint.clone();
+                async move {
+                    assert_eq!(
+                        endpoint
+                            .commands_for(
+                                &mock_target(port, "ABCD"),
+                                &[
+                                    ("Fixture.begin", json!({"group":group})),
+                                    ("Fixture.end", json!({"group":group})),
+                                ]
+                            )
+                            .await
+                            .unwrap(),
+                        vec![json!(group), json!(group)],
+                    );
+                }
+            }));
+            tokio::join!(server, clients);
+        })
+        .await
+        .expect("same-target fixture deadline");
+    }
+
+    #[tokio::test]
+    async fn command_timeout_discards_socket_and_next_command_reconnects() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        timeout(COMMAND_TIMEOUT + Duration::from_secs(10), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let request = receive_request(&mut socket).await;
+                assert_eq!(request["method"], "Fixture.silent");
+                assert!(matches!(socket.next().await, None | Some(Err(_))));
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                let next = receive_request(&mut socket).await;
+                assert_eq!(next["id"], 1);
+                assert_eq!(next["method"], "Fixture.next");
+                send_result(&mut socket, &next, json!("fresh")).await;
+            };
+            let client = async {
+                let endpoint = CdpEndpoint::new(port).unwrap();
+                let target = mock_target(port, "ABCD");
+                assert_eq!(
+                    endpoint
+                        .commands_for(&target, &[("Fixture.silent", json!({}))])
+                        .await
+                        .unwrap_err(),
+                    UpstreamError::Timeout,
+                );
+                assert_eq!(
+                    endpoint
+                        .commands_for(&target, &[("Fixture.next", json!({}))])
+                        .await
+                        .unwrap(),
+                    vec![json!("fresh")],
+                );
+            };
+            tokio::join!(server, client);
+        })
+        .await
+        .expect("command timeout fixture deadline");
+    }
+
+    #[test]
+    fn target_cache_is_bounded_and_does_not_evict_active_slots() {
+        let endpoint = CdpEndpoint::new(9222).unwrap();
+        let mut active = Vec::new();
+        for index in 0..MAX_CACHED_TARGETS {
+            active.push(endpoint.target_slot(&format!("{index:04X}")).unwrap());
+        }
+        assert!(endpoint.target_slot("FFFF").is_err());
+        assert!(Arc::ptr_eq(
+            &active[0],
+            &endpoint.target_slot("0000").unwrap()
+        ));
+        active.pop();
+        assert!(endpoint.target_slot("FFFF").is_ok());
+        assert_eq!(
+            endpoint.connections.lock().unwrap().len(),
+            MAX_CACHED_TARGETS
+        );
+    }
 
     #[test]
     fn only_exact_chromedriver_target_handles_are_accepted() {

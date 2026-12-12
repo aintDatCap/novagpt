@@ -43,6 +43,9 @@ pub struct LocalSettings {
     /// Optional override of the private, per-user VM store.
     pub vm_home: Option<PathBuf>,
     pub browser_enabled: bool,
+    /// Bounded browser worker admission and ordinary queued assignments.
+    pub subagent_max_active: usize,
+    pub subagent_max_queued: usize,
     pub chrome_executable: Option<PathBuf>,
     pub auto_start_mcp: bool,
     /// Opt-in metadata-only tool usage profiler (never records prompts or results).
@@ -67,6 +70,8 @@ impl Default for LocalSettings {
             vm_enabled: false,
             vm_home: None,
             browser_enabled: false,
+            subagent_max_active: 6,
+            subagent_max_queued: 6,
             chrome_executable: None,
             auto_start_mcp: false,
             usage_profiler_enabled: false,
@@ -103,7 +108,9 @@ fn load_from(dir: &Path) -> io::Result<LocalSettings> {
         Err(error) => return Err(error),
         Ok(_) => {}
     }
-    let cfg: LocalSettings = serde_json::from_slice(&read_limited(&file)?)?;
+    let mut cfg: LocalSettings = serde_json::from_slice(&read_limited(&file)?)?;
+    // Missing optional roots never authorize access or block startup.
+    cfg.prune_missing_roots()?;
     cfg.validate()?;
     Ok(cfg)
 }
@@ -200,9 +207,39 @@ impl LocalSettings {
             None => Ok(global_dir()?.join("vm-store")),
         }
     }
+    pub(crate) fn prune_missing_roots(&mut self) -> io::Result<()> {
+        if self.allowed_roots.len() > 16 {
+            return Err(invalid("invalid allowed root count"));
+        }
+        let mut existing = Vec::with_capacity(self.allowed_roots.len());
+        for path in &self.allowed_roots {
+            if !path.is_absolute() {
+                return Err(invalid("allowed root must be absolute"));
+            }
+            match fs::symlink_metadata(path) {
+                Ok(_) => existing.push(path.clone()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let skipped = self.allowed_roots.len() - existing.len();
+        if skipped > 0 {
+            eprintln!(
+                "Warning: ignored {skipped} missing saved allowed root(s); update saved settings to remove them permanently."
+            );
+        }
+        self.allowed_roots = existing;
+        Ok(())
+    }
+
     pub fn validate(&self) -> io::Result<()> {
         if self.version != 1 || self.port == 0 || self.allowed_roots.len() > 16 {
             return Err(invalid("invalid version, port or allowed root count"));
+        }
+        if !(1..=novagpt_agents::MAX_CONCURRENT_AGENTS).contains(&self.subagent_max_active)
+            || self.subagent_max_queued > novagpt_agents::MAX_QUEUED_AGENTS
+        {
+            return Err(invalid("invalid subagent concurrency or queue limit"));
         }
         for path in &self.allowed_roots {
             if !path.is_absolute() || !path.is_dir() {
@@ -391,6 +428,55 @@ mod tests {
             .expect_err("shared config directory must be rejected");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(!config_dir.path().join("config.json").exists());
+    }
+
+    #[test]
+    fn deleted_optional_root_does_not_prevent_startup_or_change_disk() {
+        let config = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(config.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let valid = tempfile::tempdir().unwrap();
+        let deleted = tempfile::tempdir().unwrap();
+        let missing = deleted.path().to_path_buf();
+        let original = LocalSettings {
+            allowed_roots: vec![valid.path().to_path_buf(), missing.clone()],
+            ..Default::default()
+        };
+        let file = save_to(&original, config.path()).unwrap();
+        deleted.close().unwrap();
+        let bytes = fs::read(&file).unwrap();
+        let loaded = load_from(config.path()).unwrap();
+        assert_eq!(loaded.allowed_roots, vec![valid.path().to_path_buf()]);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert!(original.validate().is_err());
+        let registry =
+            novagpt_core::WorkspaceRegistry::new(config.path(), &loaded.allowed_roots).unwrap();
+        assert!(registry.open_workspace(valid.path()).is_ok());
+        fs::create_dir(&missing).unwrap();
+        assert!(registry.open_workspace(&missing).is_err());
+        fs::remove_dir(&missing).unwrap();
+    }
+
+    #[test]
+    fn invalid_saved_roots_are_not_silently_accepted() {
+        let config = tempfile::tempdir().unwrap();
+        let file = config.path().join("not-a-directory");
+        fs::write(&file, "").unwrap();
+        for path in [PathBuf::from("relative"), file] {
+            let settings = LocalSettings {
+                allowed_roots: vec![path],
+                ..Default::default()
+            };
+            fs::write(
+                config.path().join("config.json"),
+                serde_json::to_vec(&settings).unwrap(),
+            )
+            .unwrap();
+            assert!(load_from(config.path()).is_err());
+        }
     }
 
     #[test]

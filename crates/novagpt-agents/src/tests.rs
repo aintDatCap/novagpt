@@ -2369,6 +2369,150 @@ async fn followups_and_spawns_share_the_same_active_capacity() {
     );
 }
 
+#[tokio::test]
+async fn configured_concurrency_matrix_keeps_worker_results_isolated() {
+    for count in [1, 2, 4, 6, 8, 12] {
+        let root = tempfile::tempdir().unwrap();
+        let (entered, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let manager = AgentManager::new(
+            WorkspaceRegistry::new(root.path(), &[]).unwrap(),
+            Arc::new(OrderedWorkers {
+                entered,
+                cancelled: Mutex::new(Vec::new()),
+                closed: Mutex::new(Vec::new()),
+            }),
+        )
+        .with_limits(count, 0)
+        .unwrap();
+        let mut ids = Vec::new();
+        let mut releases = std::collections::HashMap::new();
+        for n in 0..count {
+            ids.push(manager.spawn(tab_task(n)).await.unwrap().id);
+        }
+        for _ in 0..count {
+            let (id, release) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), received.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(releases.insert(id, release).is_none());
+        }
+        assert!(matches!(
+            manager.spawn(tab_task(99)).await,
+            Err(AgentError::Capacity)
+        ));
+        for id in ids.iter().rev() {
+            releases.remove(id).unwrap().send(()).unwrap();
+            let finished = manager.wait(id, 2).await.unwrap().agent;
+            assert_eq!(finished.state, AgentState::Completed);
+            assert!(finished.startup_gate_wait_ms.is_some());
+            assert_eq!(
+                finished.result.unwrap().raw_response,
+                format!("response for {id}")
+            );
+        }
+        manager.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn bounded_queue_is_fifo_and_never_opens_cancelled_assignments() {
+    let root = tempfile::tempdir().unwrap();
+    let (entered, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let manager = AgentManager::new(
+        WorkspaceRegistry::new(root.path(), &[]).unwrap(),
+        Arc::new(OrderedWorkers {
+            entered,
+            cancelled: Mutex::new(Vec::new()),
+            closed: Mutex::new(Vec::new()),
+        }),
+    )
+    .with_limits(1, 2)
+    .unwrap();
+    let a = manager.spawn(tab_task(0)).await.unwrap();
+    let (id, release_a) = received.recv().await.unwrap();
+    assert_eq!(id, a.id);
+    let b = manager.spawn(tab_task(1)).await.unwrap();
+    let c = manager.spawn(tab_task(2)).await.unwrap();
+    assert_eq!(b.state, AgentState::Queued);
+    assert_eq!(c.state, AgentState::Queued);
+    assert!(matches!(
+        manager.spawn(tab_task(3)).await,
+        Err(AgentError::Capacity)
+    ));
+    assert!(manager.wait(&b.id, 1).await.unwrap().timed_out);
+    assert!(received.try_recv().is_err());
+    release_a.send(()).unwrap();
+    let (id, release_b) = tokio::time::timeout(std::time::Duration::from_secs(3), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(id, b.id);
+    manager.cancel(&c.id).await.unwrap();
+    let d = manager.spawn(tab_task(3)).await.unwrap();
+    assert_eq!(d.state, AgentState::Queued);
+    release_b.send(()).unwrap();
+    let (id, release_d) = tokio::time::timeout(std::time::Duration::from_secs(3), received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(id, d.id);
+    release_d.send(()).unwrap();
+    assert_eq!(
+        manager.wait(&d.id, 2).await.unwrap().agent.state,
+        AgentState::Completed
+    );
+    assert_eq!(
+        manager.result(&c.id).await.unwrap().state,
+        AgentState::Cancelled
+    );
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn uncertain_watchdog_reclaims_slot_after_callback_inactivity() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = AgentManager::new(
+        WorkspaceRegistry::new(root.path(), &[]).unwrap(),
+        Arc::new(TimeoutAfterSubmission),
+    )
+    .with_limits(1, 1)
+    .unwrap();
+    let a = manager.spawn(tab_task(0)).await.unwrap();
+    let waiting = manager.wait(&a.id, 2).await.unwrap().agent;
+    assert_eq!(
+        waiting.waiting_reason,
+        Some(AgentWaitingReason::BrowserUncertain)
+    );
+    let code = manager.inner.entries.lock().await[&a.id]
+        .completion_code
+        .clone();
+    manager.progress(&a.id, &code, "working").await.unwrap();
+    assert!(
+        manager
+            .result(&a.id)
+            .await
+            .unwrap()
+            .last_activity_unix_ms
+            .is_some()
+    );
+    let queued = manager.spawn(tab_task(1)).await.unwrap();
+    assert_eq!(queued.state, AgentState::Queued);
+    manager
+        .watch_uncertain(&a.id, a.epoch, std::time::Duration::from_millis(20))
+        .await;
+    assert_eq!(
+        manager.result(&a.id).await.unwrap().state,
+        AgentState::Failed
+    );
+    assert!(manager.finished(&a.id, &code, "late").await.is_err());
+    assert_eq!(
+        manager.wait(&queued.id, 3).await.unwrap().agent.state,
+        AgentState::Waiting
+    );
+    manager.shutdown().await;
+}
+
 struct TabLifecycle {
     closed: Mutex<Vec<String>>,
     fail_send: bool,

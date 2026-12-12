@@ -33,7 +33,8 @@ pub use backend::{AgentBackend, BackendFailure, ChatGptBackend};
 pub use contract::{
     ActivityEvent, AgentActivity, AgentActivityWait, AgentCompletionAck, AgentCreateReceipt,
     AgentError, AgentInfo, AgentLogStage, AgentOutput, AgentPatchReceipt, AgentResult, AgentRole,
-    AgentState, AgentStatus, AgentToolProbe, AgentVmLease, AgentVmState, AgentWait, SpawnAgent,
+    AgentState, AgentStatus, AgentToolProbe, AgentVmLease, AgentVmState, AgentWait,
+    AgentWaitingReason, SpawnAgent,
 };
 
 #[cfg(feature = "coding")]
@@ -61,6 +62,12 @@ use uuid::Uuid;
 
 #[cfg(feature = "coding")]
 const MAX_AGENTS: usize = 6;
+#[cfg(feature = "coding")]
+pub const MAX_CONCURRENT_AGENTS: usize = 12;
+#[cfg(feature = "coding")]
+pub const MAX_QUEUED_AGENTS: usize = 12;
+#[cfg(feature = "coding")]
+const UNCERTAIN_IDLE_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 #[cfg(feature = "coding")]
 const MAX_RECORDS: usize = 64;
 
@@ -117,7 +124,9 @@ struct Entry {
     allowed_paths: Vec<PathBuf>,
     patch_gate: Arc<Mutex<()>>,
     ready: bool,
-    waiting_manual: bool,
+    queued_order: u64,
+    queued_at: tokio::time::Instant,
+    last_activity: tokio::time::Instant,
     /// 0 until the execution completes; higher means completed later.
     completed_seq: u64,
     // Notifications carry no copy of the authoritative entry.
@@ -172,6 +181,8 @@ impl Entry {
             description,
         };
         self.info.activity_sequence = sequence;
+        self.info.last_activity_unix_ms = Some(timestamp_ms);
+        self.last_activity = tokio::time::Instant::now();
         self.activity_events.push_back(event.clone());
         if self.activity_events.len() > MAX_ACTIVITY_EVENTS
             && let Some(evicted) = self.activity_events.pop_front()
@@ -246,6 +257,8 @@ struct Inner {
     entries: Mutex<HashMap<String, Entry>>,
     history: OnceLock<Arc<history::History>>,
     max_agents: usize,
+    max_queue: usize,
+    next_queue_seq: AtomicU64,
     max_live_tabs: usize,
     /// Monotonic completion order for bounded tab eviction.
     next_completed_seq: AtomicU64,
@@ -276,6 +289,8 @@ impl AgentManager {
                 entries: Mutex::new(HashMap::new()),
                 history: OnceLock::new(),
                 max_agents: MAX_AGENTS,
+                max_queue: 0,
+                next_queue_seq: AtomicU64::new(1),
                 max_live_tabs: MAX_LIVE_TABS,
                 next_completed_seq: AtomicU64::new(1),
                 reporter: OnceLock::new(),
@@ -283,6 +298,18 @@ impl AgentManager {
                 conversation_recorder: OnceLock::new(),
             }),
         }
+    }
+
+    /// Configure bounded admission before sharing the manager with callers.
+    pub fn with_limits(mut self, active: usize, queued: usize) -> AgentResult<Self> {
+        if !(1..=MAX_CONCURRENT_AGENTS).contains(&active) || queued > MAX_QUEUED_AGENTS {
+            return Err(AgentError::Invalid);
+        }
+        let inner = Arc::get_mut(&mut self.inner).ok_or(AgentError::Invalid)?;
+        inner.max_agents = active;
+        inner.max_queue = queued;
+        inner.max_live_tabs = active + (MAX_LIVE_TABS - MAX_AGENTS);
+        Ok(self)
     }
 
     /// Open the private metadata archive before accepting assignments.
@@ -449,22 +476,29 @@ impl AgentManager {
         if self.inner.stopping.load(Ordering::Acquire) {
             return Err(AgentError::ShuttingDown);
         }
-        {
+        let queued = {
             let agents = self.inner.entries.lock().await;
             if agents.len() >= MAX_RECORDS {
                 return Err(AgentError::RecordCapacity);
             }
-            if agents
+            let active = agents
                 .values()
                 .filter(|entry| {
                     matches!(entry.info.state, AgentState::Running | AgentState::Waiting)
                 })
-                .count()
-                >= self.inner.max_agents
-            {
+                .count();
+            let pending = agents
+                .values()
+                .filter(|entry| entry.info.state == AgentState::Queued)
+                .count();
+            let queued = active >= self.inner.max_agents || pending > 0;
+            // Do not provision VM resources before admission. VM and follow-up
+            // requests retain explicit capacity rejection.
+            if queued && (pending >= self.inner.max_queue || vm_image.is_some()) {
                 return Err(AgentError::Capacity);
             }
-        }
+            queued
+        };
         let vm_lease = if let Some(image) = vm_image {
             let manager = self.inner.vm.get().ok_or(AgentError::VmUnavailable)?;
             let guest = manager
@@ -529,7 +563,11 @@ impl AgentManager {
             id: id.clone(),
             workspace_id: workspace.workspace_id,
             role: request.role,
-            state: AgentState::Running,
+            state: if queued {
+                AgentState::Queued
+            } else {
+                AgentState::Running
+            },
             backend: self.inner.backend.name().into(),
             model: self.inner.backend.model().into(),
             connector_name: connector_name.map(str::to_owned),
@@ -544,6 +582,10 @@ impl AgentManager {
             created_paths: Vec::new(),
             epoch: 1,
             activity_sequence: 0,
+            last_activity_unix_ms: None,
+            waiting_reason: None,
+            queue_wait_ms: if queued { None } else { Some(0) },
+            startup_gate_wait_ms: None,
         };
         if let Err(error) = self.remember(&info).await {
             if let (Some(vm), Some(lease)) = (self.inner.vm.get(), &info.vm) {
@@ -572,13 +614,22 @@ impl AgentManager {
                     allowed_paths,
                     patch_gate: Arc::new(Mutex::new(())),
                     ready: false,
-                    waiting_manual: false,
+                    queued_order: if queued {
+                        self.inner.next_queue_seq.fetch_add(1, Ordering::Relaxed)
+                    } else {
+                        0
+                    },
+                    queued_at: tokio::time::Instant::now(),
+                    last_activity: tokio::time::Instant::now(),
                     completed_seq: 0,
                     updates,
                 },
             );
         }
         self.emit(&id, AgentLogStage::Created);
+        if queued {
+            self.emit(&id, AgentLogStage::Queued);
+        }
         self.start(id, prompt, true, 1, info.workspace_id.clone());
         Ok(info)
     }
@@ -593,8 +644,23 @@ impl AgentManager {
     ) {
         let manager = self.clone();
         let task = tokio::spawn(async move {
+            if !manager.await_admission(&id, epoch).await {
+                return;
+            }
             let outcome = async {
+                let gate_started = tokio::time::Instant::now();
                 let tab_guard = manager.inner.tab_gate.lock().await;
+                {
+                    let mut entries = manager.inner.entries.lock().await;
+                    if let Some(entry) = entries.get_mut(&id)
+                        && entry.info.epoch == epoch
+                        && entry.info.state == AgentState::Running
+                    {
+                        entry.info.startup_gate_wait_ms = Some(
+                            gate_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                        );
+                    }
+                }
                 if !manager.is_active(&id, epoch).await {
                     return Err(BackendFailure::Unavailable);
                 }
@@ -713,13 +779,14 @@ impl AgentManager {
                     }
                     Err(BackendFailure::Manual(reason)) => {
                         entry.info.state = AgentState::Waiting;
-                        entry.waiting_manual = true;
+                        entry.info.waiting_reason = Some(AgentWaitingReason::ManualAction);
                         entry.info.error =
                             Some(format!("Manual {reason} required in visible browser"));
                     }
                     Err(BackendFailure::Uncertain(reason)) => {
                         entry.info.state = AgentState::Waiting;
-                        entry.waiting_manual = false;
+                        entry.info.waiting_reason = Some(AgentWaitingReason::BrowserUncertain);
+                        entry.last_activity = tokio::time::Instant::now();
                         entry.info.error = Some(reason.to_owned());
                     }
                     Err(BackendFailure::Unavailable) => {
@@ -759,6 +826,13 @@ impl AgentManager {
             if matches!(terminal, Some(AgentState::Completed | AgentState::Failed)) {
                 manager.cleanup_vm(&id).await;
             }
+            // Never hold the mutation gate while awaiting a late callback.
+            drop(_patch_guard);
+            if terminal == Some(AgentState::Waiting) {
+                manager
+                    .watch_uncertain(&id, epoch, UNCERTAIN_IDLE_LIMIT)
+                    .await;
+            }
         });
         let mut tasks = self.inner.tasks.lock().unwrap_or_else(|e| e.into_inner());
         tasks.workers.retain(|task| !task.is_finished());
@@ -780,7 +854,12 @@ impl AgentManager {
             .lock()
             .await
             .values()
-            .filter(|entry| matches!(entry.info.state, AgentState::Running | AgentState::Waiting))
+            .filter(|entry| {
+                matches!(
+                    entry.info.state,
+                    AgentState::Queued | AgentState::Running | AgentState::Waiting
+                )
+            })
             .map(|entry| entry.info.id.clone())
             .collect();
         drop(_admission);
@@ -813,6 +892,145 @@ impl AgentManager {
                 task.abort();
                 let _ = task.await;
             }
+        }
+    }
+
+    /// Reclaim an uncertain execution only after a bounded quiet period.
+    /// Authenticated activity extends the deadline; a late completion wins
+    /// if it claims the mutation gate first. This never resubmits a prompt.
+    async fn watch_uncertain(&self, id: &str, epoch: u64, idle: std::time::Duration) {
+        let mut updates = {
+            let entries = self.inner.entries.lock().await;
+            let Some(entry) = entries.get(id) else {
+                return;
+            };
+            entry.updates.subscribe()
+        };
+        loop {
+            let deadline = {
+                let entries = self.inner.entries.lock().await;
+                let Some(entry) = entries.get(id) else {
+                    return;
+                };
+                if entry.info.epoch != epoch
+                    || entry.info.state != AgentState::Waiting
+                    || entry.info.waiting_reason != Some(AgentWaitingReason::BrowserUncertain)
+                    || entry.completion_claimed
+                {
+                    return;
+                }
+                entry.last_activity + idle
+            };
+            tokio::select! {
+                result = updates.changed() => { if result.is_err() { return; } continue; }
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+            let Ok(gate) = self.patch_gate(id).await else {
+                return;
+            };
+            let _guard = gate.lock().await;
+            let info = {
+                let mut entries = self.inner.entries.lock().await;
+                let Some(entry) = entries.get_mut(id) else {
+                    return;
+                };
+                if entry.info.epoch != epoch
+                    || entry.info.state != AgentState::Waiting
+                    || entry.info.waiting_reason != Some(AgentWaitingReason::BrowserUncertain)
+                    || entry.completion_claimed
+                {
+                    return;
+                }
+                if entry.last_activity.elapsed() < idle {
+                    continue;
+                }
+                entry.info.state = AgentState::Failed;
+                entry.info.waiting_reason = None;
+                entry.info.error = Some("Browser outcome remains uncertain after callback inactivity; verify workspace before starting another worker. No automatic replay.".into());
+                entry.ready = false;
+                entry.pending_prompt.clear();
+                entry.updates.send_replace(());
+                entry.info.clone()
+            };
+            self.emit(id, AgentLogStage::WatchdogExpired);
+            let _ = self.remember(&info).await;
+            self.inner.backend.close(id).await;
+            self.cleanup_vm(id).await;
+            return;
+        }
+    }
+
+    /// FIFO admission for ordinary queued assignments; no tab or VM exists
+    /// until a slot is reserved. The admission lock is never held while idle.
+    async fn await_admission(&self, id: &str, epoch: u64) -> bool {
+        if self.is_active(id, epoch).await {
+            return !self.inner.stopping.load(Ordering::Acquire);
+        }
+        loop {
+            let admitted = {
+                let _gate = self.inner.spawn_gate.lock().await;
+                if self.inner.stopping.load(Ordering::Acquire) {
+                    return false;
+                }
+                let mut entries = self.inner.entries.lock().await;
+                let Some(entry) = entries.get(id) else {
+                    return false;
+                };
+                if entry.info.epoch != epoch {
+                    return false;
+                }
+                if entry.info.state == AgentState::Running {
+                    return true;
+                }
+                if entry.info.state != AgentState::Queued {
+                    return false;
+                }
+                let active = entries
+                    .values()
+                    .filter(|e| matches!(e.info.state, AgentState::Running | AgentState::Waiting))
+                    .count();
+                let first = entries
+                    .values()
+                    .filter(|e| e.info.state == AgentState::Queued)
+                    .min_by_key(|e| e.queued_order)
+                    .map(|e| e.info.id.as_str());
+                if active < self.inner.max_agents && first == Some(id) {
+                    let Some(entry) = entries.get_mut(id) else {
+                        return false;
+                    };
+                    entry.info.state = AgentState::Running;
+                    entry.info.queue_wait_ms = Some(
+                        entry
+                            .queued_at
+                            .elapsed()
+                            .as_millis()
+                            .min(u128::from(u64::MAX)) as u64,
+                    );
+                    entry.updates.send_replace(());
+                    Some(entry.info.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(info) = admitted {
+                if self.remember(&info).await.is_err() {
+                    let mut entries = self.inner.entries.lock().await;
+                    if let Some(entry) = entries.get_mut(id)
+                        && entry.info.epoch == epoch
+                        && entry.info.state == AgentState::Running
+                    {
+                        entry.info.state = AgentState::Failed;
+                        entry.info.error =
+                            Some("Agent history unavailable; no assignment dispatched".into());
+                        entry.pending_prompt.clear();
+                        entry.updates.send_replace(());
+                    }
+                    return false;
+                }
+                self.emit(id, AgentLogStage::Admitted);
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
         }
     }
 
@@ -916,6 +1134,9 @@ impl AgentManager {
             .values()
             .filter(|entry| matches!(entry.info.state, AgentState::Running | AgentState::Waiting))
             .count();
+        let has_queue = agents
+            .values()
+            .any(|entry| entry.info.state == AgentState::Queued);
         let entry = agents.get_mut(id).ok_or(AgentError::NotFound)?;
         if entry.completion_claimed {
             return Err(AgentError::Busy);
@@ -934,17 +1155,17 @@ impl AgentManager {
         {
             return Err(AgentError::VmLeaseEnded);
         }
-        if resume && !entry.waiting_manual {
+        if resume && entry.info.waiting_reason != Some(AgentWaitingReason::ManualAction) {
             return Err(AgentError::NotWaiting);
         }
         match entry.info.state {
             AgentState::Cancelled => return Err(AgentError::Cancelled),
-            AgentState::Running => return Err(AgentError::Busy),
+            AgentState::Queued | AgentState::Running => return Err(AgentError::Busy),
             AgentState::Waiting if !resume => return Err(AgentError::NotWaiting),
             state if state != AgentState::Waiting && resume => return Err(AgentError::NotWaiting),
             _ => {}
         }
-        if !resume && active >= self.inner.max_agents {
+        if !resume && (active >= self.inner.max_agents || has_queue) {
             return Err(AgentError::Capacity);
         }
         let prompt = if resume {
@@ -966,6 +1187,7 @@ impl AgentManager {
             entry.activity_reports = 0;
             entry.activity_dropped_before = entry.info.activity_sequence;
             entry.activity_events.clear();
+            entry.info.last_activity_unix_ms = None;
             let mut next = format!(
                 "{}\n\nWHEN FINISHED: Call the NovaGPT MCP tool subagent_finished with id={id}, code={code}, and result=<your complete final report>. Do this once. Keep the six-character code private; do not include it in messages or logs.",
                 new_prompt.unwrap_or_default()
@@ -983,7 +1205,10 @@ impl AgentManager {
         let epoch = entry.info.epoch;
         entry.completed_seq = 0;
         entry.info.state = AgentState::Running;
-        entry.waiting_manual = false;
+        entry.info.queue_wait_ms = Some(0);
+        entry.info.startup_gate_wait_ms = None;
+        entry.info.waiting_reason = None;
+        entry.last_activity = tokio::time::Instant::now();
         entry.info.error = None;
         entry.info.result = None;
         if !resume {
@@ -1067,6 +1292,7 @@ impl AgentManager {
             }
             entry.info.epoch += 1; // invalidates any pending backend completion
             entry.info.state = AgentState::Cancelled;
+            entry.info.waiting_reason = None;
             entry.ready = false;
             entry.pending_prompt.clear();
             entry.updates.send_replace(());
@@ -1196,6 +1422,7 @@ impl AgentManager {
         entry.completion_claimed = false;
         entry.info.result = Some(output);
         entry.info.state = AgentState::Completed;
+        entry.info.waiting_reason = None;
         entry.completed_seq = self.inner.next_completed_seq.fetch_add(1, Ordering::AcqRel);
         entry.updates.send_replace(());
         let ack = AgentCompletionAck {

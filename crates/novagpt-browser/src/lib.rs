@@ -102,11 +102,108 @@ const MAX_DIAGNOSTIC_EVENTS: usize = 24;
 // allowed a longer but still finite deadline; never replay an uncertain send.
 const REPLY_SOFT_TIMEOUT: Duration = Duration::from_secs(300);
 const REPLY_ACTIVE_TIMEOUT: Duration = Duration::from_secs(3600);
+const REPLY_SETTLE_GRACE: Duration = Duration::from_secs(10);
+const REPLY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
 fn reply_timed_out(elapsed: Duration, generating: bool) -> bool {
     elapsed >= REPLY_ACTIVE_TIMEOUT || (elapsed >= REPLY_SOFT_TIMEOUT && !generating)
 }
+fn reply_deadline_reached(
+    elapsed: Duration,
+    generating: bool,
+    last_generating: Option<Duration>,
+    candidate: bool,
+) -> bool {
+    if elapsed >= REPLY_ACTIVE_TIMEOUT {
+        return true;
+    }
+    let settling = last_generating
+        .is_some_and(|last| elapsed.saturating_sub(last) < REPLY_SETTLE_GRACE)
+        || (candidate && elapsed < REPLY_SOFT_TIMEOUT + REPLY_SETTLE_GRACE);
+    reply_timed_out(elapsed, generating || settling)
+}
+
+fn retryable_reply_read(error: &BrowserError) -> bool {
+    matches!(
+        error,
+        BrowserError::Protocol
+            | BrowserError::Timeout
+            | BrowserError::Unavailable
+            | BrowserError::NotRunning
+    )
+}
+
+#[derive(Clone, Copy)]
+struct PendingReply {
+    before: usize,
+    started: Instant,
+}
+
+struct ReplyPollHealth {
+    started: Instant,
+    last_attempt: Instant,
+    last_success: Option<Instant>,
+    attempts: u64,
+    retries: u64,
+    consecutive_failures: u8,
+    generating: Option<bool>,
+    last_read_ms: Option<u64>,
+    max_read_ms: u64,
+    used_js_heap_bytes: Option<u64>,
+}
+
+impl ReplyPollHealth {
+    fn new(started: Instant) -> Self {
+        Self {
+            started,
+            last_attempt: Instant::now(),
+            last_success: None,
+            attempts: 0,
+            retries: 0,
+            consecutive_failures: 0,
+            generating: None,
+            last_read_ms: None,
+            max_read_ms: 0,
+            used_js_heap_bytes: None,
+        }
+    }
+
+    fn snapshot(&self) -> ReplyPollDiagnostics {
+        ReplyPollDiagnostics {
+            elapsed_seconds: self.started.elapsed().as_secs(),
+            last_attempt_age_seconds: self.last_attempt.elapsed().as_secs(),
+            last_success_age_seconds: self.last_success.map(|time| time.elapsed().as_secs()),
+            attempts: self.attempts,
+            retries: self.retries,
+            consecutive_failures: self.consecutive_failures,
+            generating: self.generating,
+            last_read_ms: self.last_read_ms,
+            max_read_ms: self.max_read_ms,
+            used_js_heap_bytes: self.used_js_heap_bytes,
+        }
+    }
+}
+
+/// Metadata-only heartbeat for the most recent reply poll on this page.
+/// Ages are relative to the diagnostic read, not provider timestamps.
+#[derive(Clone, Debug, Serialize)]
+pub struct ReplyPollDiagnostics {
+    pub elapsed_seconds: u64,
+    pub last_attempt_age_seconds: u64,
+    pub last_success_age_seconds: Option<u64>,
+    pub attempts: u64,
+    pub retries: u64,
+    pub consecutive_failures: u8,
+    pub generating: Option<bool>,
+    pub last_read_ms: Option<u64>,
+    pub max_read_ms: u64,
+    /// Approximate renderer JS heap when Chrome exposes performance.memory.
+    pub used_js_heap_bytes: Option<u64>,
+}
+
 type DiagnosticReporter = Arc<dyn Fn(&str) + Send + Sync>;
+type StageReporter = Arc<dyn Fn(&str, &'static str) + Send + Sync>;
+type SharedStageReporter = Arc<RwLock<Option<StageReporter>>>;
 
 #[derive(Debug, Error)]
 pub enum BrowserError {
@@ -198,6 +295,8 @@ pub struct BrowserDiagnostics {
     /// Bounded metadata-only lifecycle events; never includes a prompt, URL or response.
     pub recent_events: Vec<String>,
     pub last_step: Option<String>,
+    /// Last reply-poll heartbeat, including read failures; not a completion signal.
+    pub reply_poll: Option<ReplyPollDiagnostics>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -222,13 +321,15 @@ struct Page {
     // project page. Later turns navigate to /c/... and skip the project check.
     project_confirmed: AtomicBool,
     send_lock: Mutex<()>,
-    pending_before: Mutex<Option<usize>>,
+    pending_before: Mutex<Option<PendingReply>>,
+    reply_health: Mutex<Option<ReplyPollHealth>>,
     manual: Mutex<Option<String>>,
     recent_events: Mutex<VecDeque<String>>,
     previous_state: Mutex<Option<String>>,
     console: Mutex<VecDeque<BrowserConsoleEntry>>,
     console_seen: Mutex<VecDeque<String>>,
     reporter: Option<DiagnosticReporter>,
+    audit: Option<(String, SharedStageReporter)>,
 }
 impl Page {
     async fn diagnostic(&self, stage: &'static str, flags: &str) {
@@ -249,6 +350,13 @@ impl Page {
         tracing::info!(target: "novagpt", event = %record, "subagent browser");
         if let Some(reporter) = &self.reporter {
             reporter(&record);
+        }
+        // Only the fixed stage name and owned opaque page ID reach the audit.
+        if let Some((id, audit)) = &self.audit {
+            let reporter = audit.read().ok().and_then(|slot| slot.clone());
+            if let Some(reporter) = reporter {
+                reporter(id, stage);
+            }
         }
     }
 
@@ -582,6 +690,7 @@ struct Inner {
     foreground_lock: Mutex<()>,
     pages: Mutex<HashMap<String, Arc<Page>>>,
     reporter: Option<DiagnosticReporter>,
+    audit: SharedStageReporter,
     pacing: InteractionPacing,
     last_open: Mutex<Option<Instant>>,
     /// Optional validated ChatGPT project used as the start page for every
@@ -711,6 +820,7 @@ impl ChatGptBrowser {
                 foreground_lock: Mutex::new(()),
                 pages: Mutex::new(HashMap::new()),
                 reporter: None,
+                audit: Arc::new(RwLock::new(None)),
                 pacing: InteractionPacing::human(),
                 last_open: Mutex::new(None),
                 project_url: RwLock::new(None),
@@ -741,6 +851,7 @@ impl ChatGptBrowser {
                 foreground_lock: Mutex::new(()),
                 pages: Mutex::new(HashMap::new()),
                 reporter: None,
+                audit: Arc::new(RwLock::new(None)),
                 pacing: InteractionPacing::instant(),
                 last_open: Mutex::new(None),
                 project_url: RwLock::new(None),
@@ -832,6 +943,21 @@ impl ChatGptBrowser {
             inner.reporter = Some(Arc::new(reporter));
         }
         self
+    }
+
+    /// Install a metadata-only observer even when the owner is already shared.
+    /// No flags, page content or provider URL are passed to this callback.
+    pub fn set_stage_reporter(
+        &self,
+        reporter: impl Fn(&str, &'static str) + Send + Sync + 'static,
+    ) -> Result<(), BrowserError> {
+        let mut slot = self
+            .inner
+            .audit
+            .write()
+            .map_err(|_| BrowserError::Unavailable)?;
+        *slot = Some(Arc::new(reporter));
+        Ok(())
     }
 
     /// Starts ordinary Chrome *without* any remote debugging or automation
@@ -1018,12 +1144,14 @@ impl ChatGptBrowser {
             project_confirmed: AtomicBool::new(conversation),
             send_lock: Mutex::new(()),
             pending_before: Mutex::new(None),
+            reply_health: Mutex::new(None),
             manual: Mutex::new(None),
             recent_events: Mutex::new(VecDeque::new()),
             previous_state: Mutex::new(None),
             console: Mutex::new(VecDeque::new()),
             console_seen: Mutex::new(VecDeque::new()),
             reporter: self.inner.reporter.clone(),
+            audit: Some((id.to_owned(), self.inner.audit.clone())),
         });
         page.diagnostic("tab_opened", "").await;
         if self.inner.stopping.load(Ordering::Acquire) {
@@ -1051,9 +1179,11 @@ impl ChatGptBrowser {
     }
 
     pub async fn diagnostics(&self, id: Option<&str>) -> BrowserDiagnostics {
-        let pages = self.inner.pages.lock().await;
-        let target = id.and_then(|id| pages.get(id));
-        let (manual, recent_events) = if let Some(page) = target {
+        let (target, page_count) = {
+            let pages = self.inner.pages.lock().await;
+            (id.and_then(|id| pages.get(id).cloned()), pages.len())
+        };
+        let (manual, recent_events, reply_poll) = if let Some(page) = &target {
             (
                 page.manual.lock().await.clone(),
                 page.recent_events
@@ -1062,13 +1192,16 @@ impl ChatGptBrowser {
                     .iter()
                     .cloned()
                     .collect::<Vec<_>>(),
+                page.reply_health
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(ReplyPollHealth::snapshot),
             )
         } else {
-            (None, Vec::new())
+            (None, Vec::new(), None)
         };
         let page_ready = target.is_some();
-        let page_count = pages.len();
-        drop(pages);
         let browser_state = {
             let runtime = self.inner.runtime.lock().await;
             match runtime.as_ref() {
@@ -1086,6 +1219,7 @@ impl ChatGptBrowser {
             automation_driver: "chrome-driver-webdriver",
             recent_events,
             last_step,
+            reply_poll,
         }
     }
 
@@ -1171,6 +1305,23 @@ impl ChatGptBrowser {
                 };
             }
             if attempted {
+                // Try one bounded, strictly read-only observation recovery
+                // on the exact original allocation. Never recreate the tab
+                // or call send_inner with a prompt after possible dispatch.
+                if let (Some(original), Some(current)) = (&original, &current)
+                    && Arc::ptr_eq(original, current)
+                    && let Some(recovered) = self.try_observe_pending(current, &mut submitted).await
+                {
+                    outcome = recovered;
+                    if outcome.is_ok()
+                        || matches!(
+                            outcome,
+                            Err(BrowserError::Manual(_) | BrowserError::Cancelled)
+                        )
+                    {
+                        return outcome;
+                    }
+                }
                 // A response timeout is not evidence of a Chrome disconnect.
                 // Both remain uncertain and neither permits prompt replay.
                 return if matches!(outcome, Err(BrowserError::Timeout)) {
@@ -1196,7 +1347,7 @@ impl ChatGptBrowser {
                         .await
                         .get(id)
                         .is_some_and(|page| page.submission_attempted.load(Ordering::Acquire));
-                if attempted && outcome.is_err() {
+                if attempted && outcome.as_ref().is_err_and(retryable_reply_read) {
                     return if matches!(outcome, Err(BrowserError::Timeout)) {
                         Err(BrowserError::Timeout)
                     } else {
@@ -1206,6 +1357,33 @@ impl ChatGptBrowser {
             }
         }
         outcome
+    }
+
+    async fn try_observe_pending(
+        &self,
+        page: &Page,
+        submitted: &mut Option<oneshot::Sender<()>>,
+    ) -> Option<Result<BrowserReply, BrowserError>> {
+        if page.transport.is_closed() || page.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        let _guard = page.send_lock.lock().await;
+        let pending = (*page.pending_before.lock().await)?;
+        if pending.started.elapsed() >= REPLY_ACTIVE_TIMEOUT {
+            return None;
+        }
+        if let Some(signal) = submitted.take() {
+            let _ = signal.send(());
+        }
+        sleep(Duration::from_secs(2)).await;
+        if page.cancelled.load(Ordering::Acquire) || page.transport.is_closed() {
+            return None;
+        }
+        page.diagnostic("reply_observation_restarted", "").await;
+        Some(
+            self.poll_reply(page, pending, 0, false, false, submitted)
+                .await,
+        )
     }
 
     async fn reconnect_runtime(&self, epoch: u64) -> Result<(), BrowserError> {
@@ -1270,6 +1448,20 @@ impl ChatGptBrowser {
         }
         page.cancelled.store(false, Ordering::Relaxed);
         page.diagnostic("send_started", "").await;
+        // Resuming a pending turn is strictly observation-only, including
+        // when the composer is absent while a tool call is in progress.
+        let existing = *page.pending_before.lock().await;
+        if let Some(pending) = existing {
+            if let Some(signal) = submitted.take() {
+                let _ = signal.send(());
+            }
+            return self
+                .poll_reply(&page, pending, 0, false, false, submitted)
+                .await;
+        }
+        if page.submission_attempted.load(Ordering::Acquire) {
+            return Err(BrowserError::AmbiguousSubmission);
+        }
         // A new Chrome target may still be navigating when the first worker
         // request arrives. Give the real page time to render instead of
         // immediately reporting a false authentication challenge.
@@ -1339,14 +1531,17 @@ impl ChatGptBrowser {
         }
         page.diagnostic("composer_ready", "").await;
         let pending = *page.pending_before.lock().await;
+        if pending.is_none() && page.submission_attempted.load(Ordering::Acquire) {
+            return Err(BrowserError::AmbiguousSubmission);
+        }
         let before_users = state["user_count"].as_u64().unwrap_or(0);
         let before_generating = state["generating"] == true;
-        let mut awaiting_ack = pending.is_none();
+        let awaiting_ack = pending.is_none();
         if !awaiting_ack && let Some(signal) = submitted.take() {
             let _ = signal.send(());
         }
-        let before = if let Some(before) = pending {
-            before
+        let pending = if let Some(pending) = pending {
+            pending
         } else {
             let before = state["assistant_count"].as_u64().unwrap_or(0) as usize;
             // A human does not start typing the instant a composer renders.
@@ -1506,56 +1701,196 @@ impl ChatGptBrowser {
                 return Err(BrowserError::SendUnavailable);
             };
             page.diagnostic("send_button_found", "").await;
-            // ChromeDriver can fail after the first event with unknown outcome.
-            submitted_in_this_call.store(true, Ordering::Release);
-            page.submission_attempted.store(true, Ordering::Release);
-            page.ever_submitted.store(true, Ordering::Release);
-            page.click_at(x, y).await?;
-            page.diagnostic("send_mouse_dispatched", "").await;
-            // The prompt was composed on this page; later turns of the same
-            // conversation stay on /c/... and need no project check.
-            page.project_confirmed.store(true, Ordering::Release);
-            *page.pending_before.lock().await = Some(before);
-            before
+            // Persist the possible submission before dispatch. A failed click
+            // response cannot prove that the browser did not receive the click.
+            let pending = PendingReply {
+                before,
+                started: Instant::now(),
+            };
+            {
+                let mut slot = page.pending_before.lock().await;
+                submitted_in_this_call.store(true, Ordering::Release);
+                page.submission_attempted.store(true, Ordering::Release);
+                page.ever_submitted.store(true, Ordering::Release);
+                page.project_confirmed.store(true, Ordering::Release);
+                *slot = Some(pending);
+            }
+            match page.click_at(x, y).await {
+                Ok(()) => page.diagnostic("send_mouse_dispatched", "").await,
+                Err(error) if retryable_reply_read(&error) => {
+                    // The click may have reached Chrome. Observe only, never
+                    // repeat input even if its acknowledgement was lost.
+                    page.diagnostic("send_dispatch_uncertain", "").await;
+                }
+                Err(error) => return Err(error),
+            }
+            pending
         };
-        // A response can remain visibly active beyond the normal deadline.
-        // Inspect live page state *before* deciding whether the turn timed out;
-        // a fixed clock alone incorrectly marked live workers as waiting.
-        let reply_started = Instant::now();
+        self.poll_reply(
+            &page,
+            pending,
+            before_users,
+            before_generating,
+            awaiting_ack,
+            submitted,
+        )
+        .await
+    }
+
+    async fn poll_reply(
+        &self,
+        page: &Page,
+        pending: PendingReply,
+        before_users: u64,
+        before_generating: bool,
+        mut awaiting_ack: bool,
+        submitted: &mut Option<oneshot::Sender<()>>,
+    ) -> Result<BrowserReply, BrowserError> {
+        // The same pending turn keeps its original deadline across manual
+        // resumes. Only an idempotent read of its exact target is retried.
+        let before = pending.before;
+        let reply_started = pending.started;
+        let hard_deadline = reply_started + REPLY_ACTIVE_TIMEOUT;
+        let jitter = !page.pacing.settle_jitter.is_zero();
+        let mut cadence = interaction::ReplyPolling::default();
         let mut extended = false;
         let mut last = String::new();
+        let mut last_count = None;
+        let mut previous_generation = None;
+        let mut last_generating = None;
+        let mut candidate_since = None;
         let mut stable = 0;
+        let mut failures = 0_u8;
+        let mut last_heartbeat = Instant::now();
+        {
+            let mut health = page.reply_health.lock().await;
+            if health
+                .as_ref()
+                .is_none_or(|health| health.started != reply_started)
+            {
+                *health = Some(ReplyPollHealth::new(reply_started));
+            }
+        }
         loop {
-            if page.cancelled.load(Ordering::Relaxed) {
-                *page.pending_before.lock().await = None;
+            if page.cancelled.load(Ordering::Acquire) {
                 return Err(BrowserError::Cancelled);
             }
-            let state = self.dom_state(&page).await?;
-            page.note_state(&state).await;
-            let elapsed = reply_started.elapsed();
-            let generating = state["generating"]
-                .as_bool()
-                .unwrap_or(state["complete"] == false);
-            if reply_timed_out(elapsed, generating) {
+            if Instant::now() >= hard_deadline {
                 page.diagnostic("reply_timeout", "").await;
                 return Err(BrowserError::Timeout);
             }
-            if elapsed >= REPLY_SOFT_TIMEOUT && !extended {
-                page.diagnostic("reply_generation_continues", "").await;
-                extended = true;
+            if page.transport.is_closed() {
+                return Err(BrowserError::AmbiguousSubmission);
+            }
+            if let Some(health) = page.reply_health.lock().await.as_mut() {
+                health.last_attempt = Instant::now();
+                health.attempts += 1;
+            }
+            let read_started = Instant::now();
+            let read = tokio::time::timeout_at(hard_deadline, self.dom_state(page));
+            tokio::pin!(read);
+            // Do not retain the manager startup gate through an indefinitely
+            // stalled read: the foreground click is already finished.
+            let result = if awaiting_ack {
+                tokio::select! {
+                    result = &mut read => result,
+                    _ = tokio::time::sleep_until(reply_started + page.pacing.submission_ack_timeout) => {
+                        awaiting_ack = false;
+                        page.diagnostic("submission_ack_timeout", "").await;
+                        if let Some(signal) = submitted.take() { let _ = signal.send(()); }
+                        read.await
+                    }
+                }
+            } else {
+                read.await
+            };
+            if let Some(health) = page.reply_health.lock().await.as_mut() {
+                let elapsed = read_started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                health.last_read_ms = Some(elapsed);
+                health.max_read_ms = health.max_read_ms.max(elapsed);
+            }
+            if page.cancelled.load(Ordering::Acquire) {
+                return Err(BrowserError::Cancelled);
+            }
+            let state = match result {
+                Err(_) => {
+                    page.diagnostic("reply_timeout", "").await;
+                    return Err(BrowserError::Timeout);
+                }
+                Ok(Ok(state)) => state,
+                Ok(Err(error)) if retryable_reply_read(&error) => {
+                    failures = failures.saturating_add(1);
+                    stable = 0;
+                    candidate_since = None;
+                    last_count = None;
+                    previous_generation = None;
+                    let delay = interaction::reply_read_retry_delay(failures, jitter);
+                    if let Some(health) = page.reply_health.lock().await.as_mut() {
+                        health.consecutive_failures = failures;
+                        health.generating = None;
+                        if delay.is_some() {
+                            health.retries += 1;
+                        }
+                    }
+                    if page.transport.is_closed() {
+                        return Err(BrowserError::AmbiguousSubmission);
+                    }
+                    let Some(delay) = delay else {
+                        page.diagnostic("reply_read_exhausted", "").await;
+                        return Err(error);
+                    };
+                    page.diagnostic(
+                        match error {
+                            BrowserError::Timeout => "reply_read_timeout",
+                            BrowserError::Protocol => "reply_read_protocol",
+                            _ => "reply_read_unavailable",
+                        },
+                        "",
+                    )
+                    .await;
+                    page.diagnostic("reply_read_retry", "").await;
+                    // Do not block other workers, reconnect the whole browser,
+                    // activate the tab, or repeat any input command.
+                    tokio::time::sleep_until(hard_deadline.min(Instant::now() + delay)).await;
+                    continue;
+                }
+                Ok(Err(error)) => return Err(error),
+            };
+            let valid = state["page_kind"] == "chatgpt"
+                && state["assistant_count"].as_u64().is_some()
+                && state["complete"].is_boolean();
+            let generating = valid && state["generating"] == true;
+            if let Some(health) = page.reply_health.lock().await.as_mut() {
+                health.last_success = Some(Instant::now());
+                health.consecutive_failures = 0;
+                health.generating = valid.then_some(generating);
+                health.used_js_heap_bytes = state["used_js_heap_bytes"].as_u64();
+            }
+            if failures != 0 {
+                page.diagnostic("reply_read_recovered", "").await;
+                failures = 0;
+            }
+            page.note_state(&state).await;
+            let elapsed = reply_started.elapsed();
+            if last_heartbeat.elapsed() >= REPLY_HEARTBEAT_INTERVAL {
+                page.diagnostic("reply_poll_heartbeat", "").await;
+                last_heartbeat = Instant::now();
             }
             if let Some(manual) = manual_reason(&state) {
                 *page.manual.lock().await = Some(manual.to_owned());
                 page.diagnostic("manual_check_after_send", manual).await;
-                // Keep pending_before, so resume does not send prompt twice.
                 return Err(BrowserError::Manual(manual));
             }
             *page.manual.lock().await = None;
+            if generating {
+                last_generating = Some(elapsed);
+            }
             let count = state["assistant_count"].as_u64().unwrap_or(0) as usize;
             if awaiting_ack {
-                let acknowledged = count > before
-                    || state["user_count"].as_u64().unwrap_or(0) > before_users
-                    || (!before_generating && state["generating"] == true);
+                let acknowledged = valid
+                    && (count > before
+                        || state["user_count"].as_u64().unwrap_or(0) > before_users
+                        || (!before_generating && generating));
                 if acknowledged || elapsed >= page.pacing.submission_ack_timeout {
                     awaiting_ack = false;
                     page.diagnostic(
@@ -1572,32 +1907,64 @@ impl ChatGptBrowser {
                     }
                 }
             }
-            if count > before {
-                let reply = state["last_text"].as_str().unwrap_or("").trim();
-                if reply.len() > MAX_REPLY {
-                    return Err(BrowserError::TooLarge);
-                }
-                if !reply.is_empty() && reply == last && state["complete"] == true {
-                    stable += 1;
-                } else {
-                    stable = 0;
-                }
-                last = reply.to_owned();
-                if stable >= 3 {
-                    *page.pending_before.lock().await = None;
-                    page.submission_attempted.store(false, Ordering::Release);
-                    page.diagnostic("reply_completed", "").await;
-                    let conversation_url = state["url"]
-                        .as_str()
-                        .filter(|url| url.starts_with("https://chatgpt.com/c/"))
-                        .map(str::to_owned);
-                    return Ok(BrowserReply {
-                        content: last,
-                        conversation_url,
-                    });
-                }
+
+            let reply = if valid && count > before {
+                state["last_text"].as_str().unwrap_or("").trim()
+            } else {
+                ""
+            };
+            if reply.len() > MAX_REPLY {
+                return Err(BrowserError::TooLarge);
             }
-            sleep(Duration::from_millis(300)).await;
+            // A copy button can coexist with a live stop control. Neither
+            // transient navigation nor an interrupted read confirms stability.
+            let candidate = !reply.is_empty() && !generating && state["complete"] == true;
+            let changed = last_count != valid.then_some(count)
+                || previous_generation != valid.then_some(generating)
+                || reply != last;
+            if candidate {
+                candidate_since.get_or_insert(elapsed);
+            } else {
+                candidate_since = None;
+            }
+            if candidate && !changed {
+                stable += 1;
+            } else {
+                stable = 0;
+            }
+            last_count = valid.then_some(count);
+            previous_generation = valid.then_some(generating);
+            last = reply.to_owned();
+
+            if elapsed >= REPLY_ACTIVE_TIMEOUT {
+                page.diagnostic("reply_timeout", "").await;
+                return Err(BrowserError::Timeout);
+            }
+            if stable >= 3 {
+                *page.pending_before.lock().await = None;
+                page.submission_attempted.store(false, Ordering::Release);
+                page.diagnostic("reply_completed", "").await;
+                let conversation_url = state["url"]
+                    .as_str()
+                    .filter(|url| url.starts_with("https://chatgpt.com/c/"))
+                    .map(str::to_owned);
+                return Ok(BrowserReply {
+                    content: last,
+                    conversation_url,
+                });
+            }
+            let settling = candidate_since
+                .is_some_and(|start| elapsed.saturating_sub(start) < REPLY_SETTLE_GRACE);
+            if reply_deadline_reached(elapsed, generating || settling, last_generating, candidate) {
+                page.diagnostic("reply_timeout", "").await;
+                return Err(BrowserError::Timeout);
+            }
+            if elapsed >= REPLY_SOFT_TIMEOUT && !extended {
+                page.diagnostic("reply_generation_continues", "").await;
+                extended = true;
+            }
+            let delay = cadence.delay(awaiting_ack || candidate, changed, jitter);
+            tokio::time::sleep_until(hard_deadline.min(Instant::now() + delay)).await;
         }
     }
 
@@ -1644,12 +2011,13 @@ impl ChatGptBrowser {
             const stop = [...document.querySelectorAll(
                 '[data-testid="stop-button"], button[aria-label="Stop"], button[aria-label="Stop generating"], button[aria-label="Interrompi"]'
             )].some(isVisible);
-            const copy = !!last?.querySelector('[data-testid="copy-turn-action-button"]');
+            // Stop visibility takes precedence over any stale turn actions.
             return {{url:location.href, title, page_kind:'chatgpt',
                 composer:!!editor, challenge, login,
                 user_count:document.querySelectorAll('[data-message-author-role="user"]').length,
                 assistant_count:assistants.length, last_text:content?.innerText || '',
-                generating:stop, complete:copy || !stop}};"#,
+                used_js_heap_bytes:performance.memory?.usedJSHeapSize ?? null,
+                generating:stop, complete:!stop}};"#,
             json!(ASSISTANTS)
         ));
         page.eval(&expression).await
@@ -2170,6 +2538,9 @@ mod tests {
 
     #[derive(Default)]
     struct MockState {
+        post_send_read_errors: usize,
+        post_send_reads_failed: usize,
+        send_releases: usize,
         handles: Vec<String>,
         current: String,
         next_handle: usize,
@@ -2410,6 +2781,14 @@ mod tests {
                 }
             } else if script.contains("assistant_count:assistants.length") {
                 state.polls += 1;
+                if state.released && state.post_send_read_errors > 0 {
+                    state.post_send_read_errors -= 1;
+                    state.post_send_reads_failed += 1;
+                    return (
+                        500,
+                        json!({"value":{"error":"script timeout","message":"fixture read error"}}),
+                    );
+                }
                 if state.polls <= state.initial_blank {
                     json!({"external":true,"transient":true,"page_kind":"initial_blank"})
                 } else if !state.verified {
@@ -2486,6 +2865,9 @@ mod tests {
                         state.pressed = true;
                     } else if params["type"] == "mouseReleased" {
                         state.released = state.pressed;
+                        if state.released {
+                            state.send_releases += 1;
+                        }
                         state.reply_ready = state.released && !state.hold_reply;
                     }
                     state.clicks += 1;
@@ -2886,6 +3268,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reply_read_failures_recover_without_resending() {
+        for failures in [2, 4] {
+            let (port, state, server) = spawn_mock().await;
+            {
+                let mut state = state.lock().await;
+                state.verified = true;
+                state.post_send_read_errors = failures;
+            }
+            let browser = ChatGptBrowser::with_test_session(test_session(port).await);
+            let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let observer = captured.clone();
+            browser
+                .set_stage_reporter(move |id, stage| {
+                    observer.lock().unwrap().push((id.to_owned(), stage))
+                })
+                .unwrap();
+            browser.open("agent-retry").await.unwrap();
+            let reply = timeout(
+                Duration::from_secs(12),
+                browser.send("agent-retry", "Fixture prompt"),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(reply.content, "Fixture answer");
+            let health = browser
+                .diagnostics(Some("agent-retry"))
+                .await
+                .reply_poll
+                .unwrap();
+            assert!(health.retries >= 2);
+            assert!(health.last_read_ms.is_some());
+            let state = state.lock().await;
+            assert_eq!(state.post_send_reads_failed, failures);
+            assert_eq!(state.send_releases, 1, "one send release");
+            let stages = captured.lock().unwrap().clone();
+            assert!(
+                stages
+                    .iter()
+                    .any(|(id, stage)| id == "agent-retry" && *stage == "reply_read_timeout")
+            );
+            if failures == 4 {
+                assert!(
+                    stages
+                        .iter()
+                        .any(|(_, stage)| *stage == "reply_observation_restarted")
+                );
+            }
+            drop(stages);
+            drop(state);
+            browser.shutdown().await;
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn worker_tab_opens_on_the_designated_project() {
         let (port, state, server) = spawn_mock().await;
         {
@@ -3253,13 +3691,18 @@ mod tests {
                 verification_seen: AtomicBool::new(false),
                 project_confirmed: AtomicBool::new(false),
                 send_lock: Mutex::new(()),
-                pending_before: Mutex::new(Some(0)),
+                pending_before: Mutex::new(Some(PendingReply {
+                    before: 0,
+                    started: Instant::now(),
+                })),
+                reply_health: Mutex::new(None),
                 manual: Mutex::new(None),
                 recent_events: Mutex::new(VecDeque::new()),
                 previous_state: Mutex::new(None),
                 console: Mutex::new(VecDeque::new()),
                 console_seen: Mutex::new(VecDeque::new()),
                 reporter: None,
+                audit: None,
             }),
         );
         session.close().await.expect("close session");
@@ -3519,12 +3962,14 @@ mod tests {
                 project_confirmed: AtomicBool::new(false),
                 send_lock: Mutex::new(()),
                 pending_before: Mutex::new(None),
+                reply_health: Mutex::new(None),
                 manual: Mutex::new(None),
                 recent_events: Mutex::new(VecDeque::new()),
                 previous_state: Mutex::new(None),
                 console: Mutex::new(VecDeque::new()),
                 console_seen: Mutex::new(VecDeque::new()),
                 reporter: None,
+                audit: None,
             }),
         );
         session.close().await.expect("expired driver target");
@@ -3558,12 +4003,14 @@ mod tests {
                 project_confirmed: AtomicBool::new(false),
                 send_lock: Mutex::new(()),
                 pending_before: Mutex::new(None),
+                reply_health: Mutex::new(None),
                 manual: Mutex::new(None),
                 recent_events: Mutex::new(VecDeque::new()),
                 previous_state: Mutex::new(None),
                 console: Mutex::new(VecDeque::new()),
                 console_seen: Mutex::new(VecDeque::new()),
                 reporter: None,
+                audit: None,
             }),
         );
         session.close().await.expect("close session");

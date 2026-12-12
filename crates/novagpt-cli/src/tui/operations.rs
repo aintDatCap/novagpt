@@ -396,6 +396,9 @@ impl Controller {
             let tx_info = tx.clone();
             let ngrok_domain = config.ngrok_domain.clone();
             let setup = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let mut config = config;
+                config.prune_missing_roots()
+                    .map_err(|_| "Invalid allowed roots.".to_string())?;
                 config
                     .validate()
                     .map_err(|_| "Invalid configuration.".to_string())?;
@@ -417,6 +420,7 @@ impl Controller {
                 let audit_dir = crate::logging::audit_directory(&root).map_err(|_| "Invalid audit directory.".to_string())?;
                 let extras = crate::server_runtime::RuntimeComponents {
                     vm, browser, browser_bridge: None, usage_enabled: config.usage_profiler_enabled,
+                    agent_limits: Some((config.subagent_max_active, config.subagent_max_queued)),
                 }.serve(&workspaces, audit_dir, session_runtime).map_err(|_| "Server metadata storage unavailable or locked.".to_string())?;
                 let resolved = token::resolve()
                     .map_err(|err| format!("HTTP token unavailable: {err}"))?;

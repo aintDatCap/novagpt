@@ -972,6 +972,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         browser,
         browser_bridge,
         usage_enabled: local.usage_profiler_enabled,
+        agent_limits: Some((local.subagent_max_active, local.subagent_max_queued)),
     };
     let mut extras = if serving {
         let audit_dir = logging::audit_directory(&root)?;

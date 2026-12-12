@@ -131,7 +131,7 @@ struct AgentCancelArgs {
 #[tool_router(router = agent_tool_router, vis = "pub(super)")]
 impl NovaMcp {
     #[tool(
-        description = "Spawn a persistent asynchronous untrusted subagent. vm_image optionally creates a disposable fork from an approved VM base (destroyed on completion/cancel/failure). connector_name is an OPTIONAL parent-selected connected-app display-name hint; omit it if unknown, never guess it from a tool namespace. The initial prompt contains the assignment immediately; there is no separate capability-preflight turn. File edits still require authenticated, credential-bound tool callbacks and verified receipts. If child tools are unavailable, the agent must report NOT APPLIED; no text-only auto-apply."
+        description = "Spawn a persistent asynchronous untrusted subagent. Ordinary assignments may be queued when active capacity is full; inspect state or wait. vm_image optionally creates a disposable fork from an approved VM base (destroyed on completion/cancel/failure). connector_name is an OPTIONAL parent-selected connected-app display-name hint; omit it if unknown, never guess it from a tool namespace. The initial prompt contains the assignment immediately; there is no separate capability-preflight turn. File edits still require authenticated, credential-bound tool callbacks and verified receipts. If child tools are unavailable, the agent must report NOT APPLIED; no text-only auto-apply."
     )]
     async fn subagent_spawn(&self, Parameters(args): Parameters<AgentSpawnArgs>) -> CallToolResult {
         let response = async {
@@ -217,7 +217,7 @@ impl NovaMcp {
     }
 
     #[tool(
-        description = "Wait up to 25 seconds for a subagent to complete, fail, be cancelled, or need human action. Returns {agent, timed_out}; timed_out=true means still running. Includes untrusted result on completion. No polling or cancellation."
+        description = "Wait up to 25 seconds for a subagent to complete, fail, be cancelled, or need human action. Returns {agent, timed_out}; timed_out=true means still queued or running. Includes untrusted result on completion. No polling or cancellation."
     )]
     async fn subagent_wait(&self, Parameters(args): Parameters<AgentWaitArgs>) -> CallToolResult {
         let response = match &self.extras.agents {

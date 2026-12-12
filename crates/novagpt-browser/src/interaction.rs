@@ -127,6 +127,41 @@ pub(crate) fn jittered(base: Duration, spread: Duration) -> Duration {
     base + Duration::from_nanos(random_u64() % spread)
 }
 
+/// Per-turn polling cadence. Only unchanged snapshots back off; acknowledgement
+/// and completion confirmation stay responsive. No delay exceeds five seconds.
+#[derive(Default)]
+pub(crate) struct ReplyPolling {
+    unchanged: u8,
+}
+
+impl ReplyPolling {
+    pub(crate) fn delay(&mut self, responsive: bool, changed: bool, jitter: bool) -> Duration {
+        if responsive || changed {
+            self.unchanged = 0;
+        } else {
+            self.unchanged = self.unchanged.saturating_add(1).min(4);
+        }
+        let base = Duration::from_millis(if responsive {
+            300
+        } else {
+            500 * (1_u64 << self.unchanged.min(3))
+        });
+        jittered(base, if jitter { base / 5 } else { Duration::ZERO })
+    }
+}
+
+/// Retry only read-only snapshots, with three bounded backoff intervals.
+pub(crate) fn reply_read_retry_delay(failures: u8, jitter: bool) -> Option<Duration> {
+    if !(1..=3).contains(&failures) {
+        return None;
+    }
+    let base = Duration::from_millis(250 * (1_u64 << (failures - 1)));
+    Some(jittered(
+        base,
+        if jitter { base / 5 } else { Duration::ZERO },
+    ))
+}
+
 /// A small coordinate wobble in `[-amplitude, amplitude]`.
 pub(crate) fn wobble(amplitude: f64) -> f64 {
     if amplitude <= 0.0 {
