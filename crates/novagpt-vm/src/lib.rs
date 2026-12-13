@@ -230,7 +230,7 @@ pub struct VmCreate {
 struct VmInner {
     root: PathBuf,
     // OS-managed exclusive lock: another NovaGPT process cannot mutate this home.
-    _home_lease: fs::File,
+    _home_lease: StoreLease,
     #[cfg(windows)]
     installer_admin: bool,
     backend: VmBackend,
@@ -242,7 +242,19 @@ pub struct VmManager {
     inner: Arc<VmInner>,
 }
 
-fn acquire_store_lease(root: &Path, name: &str, busy: VmError) -> VmResult<fs::File> {
+/// Own the lock rather than just its file descriptor. On Unix a concurrent
+/// fork can temporarily inherit the same open file description, keeping a
+/// flock alive after the parent's descriptor closes. Explicitly unlock at
+/// the end of the owning guard's lifetime, even if an inherited fd remains.
+struct StoreLease(fs::File);
+
+impl Drop for StoreLease {
+    fn drop(&mut self) {
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
+fn acquire_store_lease(root: &Path, name: &str, busy: VmError) -> VmResult<StoreLease> {
     let path = root.join(name);
     if path
         .symlink_metadata()
@@ -266,7 +278,7 @@ fn acquire_store_lease(root: &Path, name: &str, busy: VmError) -> VmResult<fs::F
             VmError::Io(error)
         }
     })?;
-    Ok(lease)
+    Ok(StoreLease(lease))
 }
 
 // Only the local CLI can construct this restricted administrative handle.
@@ -419,7 +431,7 @@ impl VmManager {
     // controls disposable forks and reads immutable, atomically published bases.
     // Every local writer of an installer or image takes this second lease.
     #[cfg(windows)]
-    fn local_installer_guard(&self) -> VmResult<Option<fs::File>> {
+    fn local_installer_guard(&self) -> VmResult<Option<StoreLease>> {
         if self.inner.installer_admin {
             Ok(None)
         } else {
@@ -1535,21 +1547,32 @@ mod tests {
             Err(VmError::HomeLeaseBusy)
         ));
         drop(clone);
-        // Concurrent tests may fork a QEMU child while the lease fd is open.
-        // A forked child shares the lock until exec closes its inherited fd.
-        // Allow that brief transition, but fail if the lease remains held.
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            match VmManager::new(temp.path()) {
-                Ok(_) => break,
-                Err(VmError::HomeLeaseBusy) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => {
-                    panic!("VM home must be reusable after releasing its lease: {error:?}")
-                }
-            }
-        }
+        assert!(VmManager::new(temp.path()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_last_owner_unlocks_even_with_inherited_file_description() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = VmManager::new(temp.path()).unwrap();
+        // dup/try_clone shares the same open file description as a forked
+        // child before exec, without requiring a timing-sensitive subprocess.
+        let inherited = first.inner._home_lease.0.try_clone().unwrap();
+        let clone = first.clone();
+        drop(first);
+        assert!(matches!(
+            VmManager::new(temp.path()),
+            Err(VmError::HomeLeaseBusy)
+        ));
+        drop(clone);
+        let second = VmManager::new(temp.path()).expect("lease explicitly released");
+        drop(inherited);
+        assert!(matches!(
+            VmManager::new(temp.path()),
+            Err(VmError::HomeLeaseBusy)
+        ));
+        drop(second);
+        assert!(VmManager::new(temp.path()).is_ok());
     }
 
     /// A local writer must not be able to redirect a stopped overlay to a

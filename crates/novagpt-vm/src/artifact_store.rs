@@ -167,6 +167,12 @@ impl Drop for ArtifactStage {
             && !meta.file_type().is_symlink()
         {
             let mut permissions = meta.permissions();
+            // Windows read-only is a file attribute, not Unix mode bits.
+            // Only the unpublished, owned staging file is made deletable.
+            #[expect(
+                clippy::permissions_set_readonly_false,
+                reason = "Windows-only cleanup of an unpublished staging artifact"
+            )]
             permissions.set_readonly(false);
             let _ = fs::set_permissions(&self.disk, permissions);
         }
@@ -212,6 +218,28 @@ mod tests {
         fs::create_dir(&empty).unwrap();
         assert!(ArtifactStage::iso(vm.root(), "old-empty").is_err());
         assert!(empty.is_dir());
+    }
+
+    #[test]
+    fn unpublished_readonly_stage_is_removed_without_touching_published_artifact() {
+        let temp = tempfile::tempdir().unwrap();
+        let vm = VmManager::new(temp.path()).unwrap();
+        let winner = ArtifactStage::iso(vm.root(), "published").unwrap();
+        fs::write(&winner.disk, b"approved").unwrap();
+        winner
+            .publish(&serde_json::json!({"approved":true}))
+            .unwrap();
+        let stage = ArtifactStage::iso(vm.root(), "unpublished").unwrap();
+        let path = stage.path.clone();
+        fs::write(&stage.disk, b"partial").unwrap();
+        let mut permissions = fs::metadata(&stage.disk).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&stage.disk, permissions).unwrap();
+        drop(stage);
+        assert!(!path.exists());
+        let published = vm.root().join("isos/published/installer.iso");
+        assert_eq!(fs::read(&published).unwrap(), b"approved");
+        assert!(fs::metadata(published).unwrap().permissions().readonly());
     }
 
     #[test]
