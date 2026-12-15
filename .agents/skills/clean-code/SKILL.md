@@ -61,6 +61,8 @@ No big deal. Don't treat comments as sacred or as a metric to hit — code that 
 - Delete comments that just restate the code (`// increment i` above `i++`).
 - Stale comments (describing behavior the code no longer has) are worse than no comment — flag them for removal on sight.
 - TODOs are fine when they carry real information (why deferred, ideally by whom/when); a bare `// TODO` isn't worth keeping.
+- Delete commented-out code: git has the history.
+- Document a non-obvious gotcha (call order, timing, a known race) at the definition. If a design decision explains it, link that decision record ([ADRs](../repo-docs/references/adrs.md)).
 
 ## 5. CUPID review
 
@@ -83,6 +85,10 @@ Use CUPID when the user asks for that framework or a broad design-quality review
 
 Simplicity rules (OAOO, rule of three, YAGNI, simplest thing): [simplicity principles](references/simplicity-principles.md). XP practices (collective ownership, pairing, CI, refactor mercilessly): [XP practices](references/xp-practices.md).
 End with what is already working and the one to three highest-leverage improvements. CUPID is a direction, not compliance: acknowledge trade-offs and avoid “violates” or “must.” Read [the full CUPID reference](references/cupid-properties.md) when a property needs deeper analysis.
+
+SOLID, repeated `if/else/switch`, objects vs data structures, livable code (Uncle Bob): [design principles](references/uncle-bob-design-principles.md).
+
+Variable scope, strings vs real types, coding to interfaces, naming conventions (Effective Java): [general programming habits](references/general-programming-habits.md).
 
 Hacker ethos (curiosity- and craftsmanship-led engineering, open-source contribution approach; refuse unauthorized access): [hacker manifesto](references/hacker-manifesto.md).
 
