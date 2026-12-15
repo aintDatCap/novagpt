@@ -2,6 +2,10 @@
 
 These are minimum acceptance requirements, not a claim that every platform and integration is fully verified. Read alongside [AGENTS.md](../AGENTS.md), [ENGINEERING_STANDARDS.md](ENGINEERING_STANDARDS.md) and [CAPABILITIES.md](CAPABILITIES.md).
 
+## Independent acceptance
+
+The root [mandatory independent review](../AGENTS.md#mandatory-independent-review) applies to every repository-changing task; these technical gates are cumulative, not substitutes for independent review. Identify the exact integrated candidate, reserve the required read-only roles, and require explicit final-candidate PASS with evidence. A failed required check, missing independent reviewer or missing required native/visual evidence prevents completion. For substantial architecture/refactoring verify both behavior and genuine simplification; for TUI changes independently inspect real output and interaction states at relevant terminal sizes. Use isolated fixtures for security and multi-client checks, never live credentials or unrelated workspace data.
+
 ## Required checks
 
 | Area | Minimum evidence |
