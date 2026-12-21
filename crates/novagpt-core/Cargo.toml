@@ -15,15 +15,15 @@ tokio.workspace = true
 reqwest.workspace = true
 # Reuse ripgrep's search engine and ignore-aware file walker. Pin pre-2026
 # compatible releases to preserve the workspace's Rust 1.88 MSRV.
-grep-regex = "=0.1.14"
-grep-searcher = "=0.1.17"
-ignore = "=0.4.34"
+grep-regex = "=0.1.15"
+grep-searcher = "=0.1.18"
+ignore = "=0.4.35"
 
 tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 # Already locked transitively; safe descriptor-relative open and process groups.
-rustix = { version = "=1.1.5", features = ["fs", "process"] }
+rustix = { version = "=1.1.6", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 # Safe wrapper assigns a suspended child to a kill-on-close Job Object before resuming it.
